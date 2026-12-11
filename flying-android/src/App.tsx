@@ -10,16 +10,14 @@ import {
 } from "@mui/material";
 import {
   Search as SearchIcon,
-  Send as SendIcon,
-  Download as DownloadIcon,
   Edit as EditIcon,
   Radar as RadarIcon,
   Settings as SettingsIcon,
 } from "@mui/icons-material";
+import TransferIcon from "@mui/icons-material/SwapHoriz";
 import {
   DiscoverPage,
-  SendPage,
-  ReceivePage,
+  TransferPage,
   SettingsPage,
   CollabEditPage,
   NearbyPage,
@@ -28,8 +26,7 @@ import { SnackbarProvider } from "./hooks";
 
 const tabs = [
   { label: "Discover", icon: <SearchIcon />, component: <DiscoverPage /> },
-  { label: "Send", icon: <SendIcon />, component: <SendPage /> },
-  { label: "Receive", icon: <DownloadIcon />, component: <ReceivePage /> },
+  { label: "Transfer", icon: <TransferIcon />, component: <TransferPage /> },
   { label: "Collab", icon: <EditIcon />, component: <CollabEditPage /> },
   { label: "Nearby", icon: <RadarIcon />, component: <NearbyPage /> },
   { label: "Settings", icon: <SettingsIcon />, component: <SettingsPage /> },

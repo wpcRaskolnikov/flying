@@ -216,8 +216,6 @@ function SendPage() {
 
   return (
     <Stack spacing={2}>
-      <Typography variant="h6">Send File</Typography>
-
       <Box sx={{ display: "flex", gap: 1 }}>
         <TextField
           fullWidth

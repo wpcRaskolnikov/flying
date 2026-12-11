@@ -214,8 +214,6 @@ function ReceivePage() {
 
   return (
     <Stack spacing={2}>
-      <Typography variant="h6">Receive File</Typography>
-
       <Box sx={{ display: "flex", gap: 1 }}>
         <TextField
           fullWidth
