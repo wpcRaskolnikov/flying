@@ -1,5 +1,5 @@
-use crate::utils::{ConnectionConfig, TransferStatus};
 use crate::ReceiveState;
+use crate::utils::{ConnectionConfig, TransferStatus};
 
 use flying::establish_connection;
 use flying::receive::run_receiver;

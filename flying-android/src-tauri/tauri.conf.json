@@ -31,5 +31,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk1N0Y3MzEyNDk1QjM2RjkKUldUNU5sdEpFbk4vbGJwcUFyUU53T0Q5cWFsTFBSRXlZdldPVjRrZlZZRHNkQ1FUaFowUExIeUcK",
+      "endpoints": [
+        "https://github.com/wpcRaskolnikov/flying/releases/download/app-updates/latest.json"
+      ]
+    }
   }
 }
