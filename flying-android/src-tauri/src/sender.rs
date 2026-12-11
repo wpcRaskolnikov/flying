@@ -141,7 +141,7 @@ async fn run_send_android(
     session.handshake(flying::VERSION, password).await?;
 
     if metadata.is_dir() {
-        let_ = send_folder_android(app, &mut session, uri, None, progress_tx).await;
+        send_folder_android(app, &mut session, uri, None, progress_tx).await?;
         session.write_u64(0).await?;
         session.flush().await?;
     } else {
