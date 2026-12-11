@@ -1,19 +1,23 @@
 import { useState } from "react";
 import {
-  Alert,
+
   Button,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
   LinearProgress,
   Stack,
+  Tooltip,
   Typography,
 } from "@mui/material";
-
+import { Update as UpdateIcon } from "@mui/icons-material";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
+import { useSnackbar } from "../hooks";
 import { getAndroidUpdateUrl } from "./androidUpdate";
 
 const isAndroid = /Android/i.test(navigator.userAgent);
@@ -21,31 +25,28 @@ const isAndroid = /Android/i.test(navigator.userAgent);
 type InstallStatus = "idle" | "downloading" | "installing" | "restarting";
 
 export default function UpdateSection({ version }: { version: string }) {
-
   const [update, setUpdate] = useState<Update | null>(null);
   const [checking, setChecking] = useState(false);
-  const [upToDate, setUpToDate] = useState(false);
+
   const [status, setStatus] = useState<InstallStatus>("idle");
   const [installed, setInstalled] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
-  const [error, setError] = useState("");
+  const { showSnackbar } = useSnackbar();
 
   async function checkForUpdate() {
-    setError("");
-    setUpToDate(false);
     setChecking(true);
     try {
       if (isAndroid) {
         const url = await getAndroidUpdateUrl(version);
         if (url) await openUrl(url);
-        else setUpToDate(true);
+        else showSnackbar("You’re up to date.");
         return;
       }
       const available = await check();
       setUpdate(available);
-      setUpToDate(available === null);
+      if (!available) showSnackbar("You’re up to date.");
     } catch (err) {
-      setError(`Could not check for updates: ${String(err)}`);
+      showSnackbar(`Could not check for updates: ${String(err)}`, "error");
     } finally {
       setChecking(false);
     }
@@ -56,12 +57,10 @@ export default function UpdateSection({ version }: { version: string }) {
     void update.close().catch(console.error);
     setUpdate(null);
     setInstalled(false);
-    setError("");
   }
 
   async function installUpdate() {
     if (!update || status !== "idle") return;
-    setError("");
     setProgress(null);
     let applied = installed;
     try {
@@ -87,9 +86,12 @@ export default function UpdateSection({ version }: { version: string }) {
       setStatus("restarting");
       await relaunch();
     } catch (err) {
-      setError(applied
-        ? `Update installed, but restart failed. You can restart Flying manually. ${String(err)}`
-        : `Could not install the update: ${String(err)}`);
+      showSnackbar(
+        applied
+          ? `Update installed, but restart failed. You can restart Flying manually. ${String(err)}`
+          : `Could not install the update: ${String(err)}`,
+        "error",
+      );
     } finally {
       setStatus("idle");
     }
@@ -99,22 +101,27 @@ export default function UpdateSection({ version }: { version: string }) {
 
   return (
     <Stack spacing={1}>
-      <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-        <Typography variant="subtitle1">About & Updates</Typography>
-        <Button
-          variant="outlined"
-          size="small"
-          disabled={checking || update !== null}
-          onClick={checkForUpdate}
-        >
-          {checking ? "Checking…" : "Check for updates"}
-        </Button>
+      <Stack direction="row" alignItems="center" justifyContent="center" gap={0.5}>
+        <Typography variant="body1" color="text.secondary">
+          Flying{version && ` v${version}`}
+        </Typography>
+        <Tooltip title={checking ? "Checking for updates…" : "Check for updates"}>
+          <span>
+            <IconButton
+              color="primary"
+              aria-label={checking ? "Checking for updates" : "Check for updates"}
+              disabled={checking || update !== null}
+              onClick={checkForUpdate}
+            >
+              {checking ? (
+                <CircularProgress size={24} aria-hidden />
+              ) : (
+                <UpdateIcon />
+              )}
+            </IconButton>
+          </span>
+        </Tooltip>
       </Stack>
-      <Typography variant="caption" color="text.secondary">
-        Flying{version && ` v${version}`}
-      </Typography>
-      {upToDate && <Alert severity="success">You’re up to date.</Alert>}
-      {!update && error && <Alert severity="error" sx={{ overflowWrap: "anywhere" }}>{error}</Alert>}
 
       <Dialog open={update !== null} onClose={dismissUpdate} fullWidth maxWidth="sm">
         <DialogTitle>Flying v{update?.version} is available</DialogTitle>
@@ -137,7 +144,7 @@ export default function UpdateSection({ version }: { version: string }) {
                 />
               </Stack>
             )}
-            {error && <Alert severity="error" sx={{ overflowWrap: "anywhere" }}>{error}</Alert>}
+
           </Stack>
         </DialogContent>
         <DialogActions>
