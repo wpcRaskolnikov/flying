@@ -13,6 +13,7 @@ import {
   Send as SendIcon,
   Download as DownloadIcon,
   Edit as EditIcon,
+  Radar as RadarIcon,
   Settings as SettingsIcon,
 } from "@mui/icons-material";
 import {
@@ -21,6 +22,7 @@ import {
   ReceivePage,
   SettingsPage,
   CollabEditPage,
+  NearbyPage,
 } from "./pages";
 import { SnackbarProvider } from "./hooks";
 
@@ -29,6 +31,7 @@ const tabs = [
   { label: "Send", icon: <SendIcon />, component: <SendPage /> },
   { label: "Receive", icon: <DownloadIcon />, component: <ReceivePage /> },
   { label: "Collab", icon: <EditIcon />, component: <CollabEditPage /> },
+  { label: "Nearby", icon: <RadarIcon />, component: <NearbyPage /> },
   { label: "Settings", icon: <SettingsIcon />, component: <SettingsPage /> },
 ];
 
@@ -97,6 +100,7 @@ function App() {
                 key={index}
                 label={tab.label}
                 icon={tab.icon}
+                sx={{ minWidth: 0, px: 0.25 }}
               />
             ))}
           </BottomNavigation>

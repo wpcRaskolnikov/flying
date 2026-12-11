@@ -29,7 +29,7 @@ sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$NEW\"/" package.json
 sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$NEW\"/" src-tauri/tauri.conf.json
 sed -i "s/^version = \"[^\"]*\"/version = \"$NEW\"/" src-tauri/Cargo.toml
 
-git add .
+git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml
 git commit -m "app release: version $NEW"
 git tag "app-v$NEW"
 git push
