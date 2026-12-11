@@ -98,6 +98,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ matrix.mobile == '' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
         with:
           projectPath: ./flying-android
           tagName: ${{ github.ref_name }}

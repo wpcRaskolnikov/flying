@@ -14,6 +14,7 @@ import { useAtom } from "jotai";
 import { portAtom } from "../store";
 import { useSnackbar } from "../hooks";
 import type { PickedEntity } from "../types";
+import UpdateSection from "./UpdateSection";
 
 function SettingsPage() {
   const [defaultFolder, setDefaultFolder] = useState<string>("");
@@ -25,8 +26,7 @@ function SettingsPage() {
     try {
       const folderPath = await invoke<string>("get_default_folder");
       setDefaultFolder(folderPath);
-      const versionStr = await getVersion();
-      setVersion(versionStr);
+
     } catch (error) {
       console.error("Failed to load settings:", error);
     }
@@ -34,6 +34,9 @@ function SettingsPage() {
 
   useEffect(() => {
     loadSettings();
+    getVersion().then(setVersion).catch((error) => {
+      console.error("Failed to load app version:", error);
+    });
   }, []);
 
   const handleFolderSelect = async () => {
@@ -107,9 +110,7 @@ function SettingsPage() {
         selection above is used as a reference but actual files go to Download.
       </Alert>
 
-      <Box sx={{ textAlign: "center", color: "text.secondary" }}>
-        <Typography variant="caption">Flying v{version}</Typography>
-      </Box>
+      <UpdateSection version={version} />
     </Stack>
   );
 }
