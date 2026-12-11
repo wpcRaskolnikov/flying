@@ -10,20 +10,18 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import { BundleType, getBundleType } from "@tauri-apps/api/app";
+
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { getAndroidUpdateUrl } from "./androidUpdate";
 
-const inAppBundles = [BundleType.App, BundleType.AppImage, BundleType.Msi, BundleType.Nsis];
 const isAndroid = /Android/i.test(navigator.userAgent);
-const appReleasePage = "https://github.com/wpcRaskolnikov/flying/releases/tag/app-v";
 
 type InstallStatus = "idle" | "downloading" | "installing" | "restarting";
 
 export default function UpdateSection({ version }: { version: string }) {
-  const [canInstall, setCanInstall] = useState(false);
+
   const [update, setUpdate] = useState<Update | null>(null);
   const [checking, setChecking] = useState(false);
   const [upToDate, setUpToDate] = useState(false);
@@ -31,7 +29,6 @@ export default function UpdateSection({ version }: { version: string }) {
   const [installed, setInstalled] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState("");
-
 
   async function checkForUpdate() {
     setError("");
@@ -44,13 +41,7 @@ export default function UpdateSection({ version }: { version: string }) {
         else setUpToDate(true);
         return;
       }
-      const available = await check({ timeout: 15000 });
-      if (available && !import.meta.env.DEV) {
-        const bundle = await getBundleType().catch(() => null);
-        setCanInstall(bundle !== null && inAppBundles.includes(bundle));
-      } else {
-        setCanInstall(false);
-      }
+      const available = await check();
       setUpdate(available);
       setUpToDate(available === null);
     } catch (err) {
@@ -68,18 +59,8 @@ export default function UpdateSection({ version }: { version: string }) {
     setError("");
   }
 
-  async function openUpdateRelease() {
-    if (!update) return;
-    setError("");
-    try {
-      await openUrl(`${appReleasePage}${encodeURIComponent(update.version)}`);
-    } catch (err) {
-      setError(`Could not open the release page: ${String(err)}`);
-    }
-  }
-
   async function installUpdate() {
-    if (!canInstall || !update || status !== "idle") return;
+    if (!update || status !== "idle") return;
     setError("");
     setProgress(null);
     let applied = installed;
@@ -142,9 +123,7 @@ export default function UpdateSection({ version }: { version: string }) {
             <Typography sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
               {update?.body || "No release notes were provided."}
             </Typography>
-            {!canInstall && (
-              <Alert severity="info">This build cannot install updates in place. Download the new version from the release page.</Alert>
-            )}
+
             {busy && (
               <Stack spacing={1}>
                 <Typography variant="body2" role="status">
@@ -163,13 +142,9 @@ export default function UpdateSection({ version }: { version: string }) {
         </DialogContent>
         <DialogActions>
           <Button onClick={dismissUpdate} disabled={busy}>{installed ? "Close" : "Later"}</Button>
-          {canInstall ? (
-            <Button variant="contained" onClick={installUpdate} disabled={busy}>
-              {installed ? "Restart" : "Update and restart"}
-            </Button>
-          ) : (
-            <Button variant="contained" onClick={openUpdateRelease}>Open release page</Button>
-          )}
+          <Button variant="contained" onClick={installUpdate} disabled={busy}>
+            {installed ? "Restart" : "Update and restart"}
+          </Button>
         </DialogActions>
       </Dialog>
     </Stack>
