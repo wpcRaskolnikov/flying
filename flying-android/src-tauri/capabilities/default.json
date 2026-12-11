@@ -9,6 +9,7 @@
     "dialog:default",
     "clipboard-manager:default",
     "clipboard-manager:allow-write-text",
-    "store:default"
+    "store:default",
+    "os:default"
   ]
 }

@@ -1290,6 +1290,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@tauri-apps/plugin-os@npm:~2":
+  version: 2.4.0
+  resolution: "@tauri-apps/plugin-os@npm:2.4.0"
+  dependencies:
+    "@tauri-apps/api": "npm:^2.12.0"
+  checksum: 10c0/5ba48b50a3757471303e3666de4c6d03d25558df3d436dab5f7ef2877867d3a2c1d6b9e780b2a4d51b036e6eb1e906c5758450d21e6c0649496c4472f57fdd2b
+  languageName: node
+  linkType: hard
+
 "@tauri-apps/plugin-process@npm:^2.4.0":
   version: 2.4.0
   resolution: "@tauri-apps/plugin-process@npm:2.4.0"
@@ -2515,6 +2524,7 @@ __metadata:
     "@tauri-apps/plugin-clipboard-manager": "npm:^2.5.0"
     "@tauri-apps/plugin-dialog": "npm:^2.9.0"
     "@tauri-apps/plugin-opener": "npm:^2.7.3"
+    "@tauri-apps/plugin-os": "npm:~2"
     "@tauri-apps/plugin-process": "npm:^2.4.0"
     "@tauri-apps/plugin-store": "npm:^2.5.1"
     "@tauri-apps/plugin-updater": "npm:^2.14.1"

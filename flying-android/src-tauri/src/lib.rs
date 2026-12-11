@@ -26,7 +26,7 @@ pub struct CollabServerState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_os::init());
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_process::init())

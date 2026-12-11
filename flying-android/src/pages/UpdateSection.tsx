@@ -15,12 +15,12 @@ import {
 } from "@mui/material";
 import { Update as UpdateIcon } from "@mui/icons-material";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { platform } from "@tauri-apps/plugin-os";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useSnackbar } from "../hooks";
 import { getAndroidUpdateUrl } from "./androidUpdate";
 
-const isAndroid = /Android/i.test(navigator.userAgent);
 
 type InstallStatus = "idle" | "downloading" | "installing" | "restarting";
 
@@ -36,7 +36,7 @@ export default function UpdateSection({ version }: { version: string }) {
   async function checkForUpdate() {
     setChecking(true);
     try {
-      if (isAndroid) {
+      if (platform() === "android") {
         const url = await getAndroidUpdateUrl(version);
         if (url) await openUrl(url);
         else showSnackbar("You’re up to date.");
