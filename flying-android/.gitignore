@@ -31,3 +31,4 @@ dist-ssr
 .yarn/build-state.yml
 .pnp.*
 *.gz
+*.md
