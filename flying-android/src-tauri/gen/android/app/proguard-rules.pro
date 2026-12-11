@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep Tauri plugin annotations and SimpleDroidBLE / SimpleDroidBridge JNI classes
+-keepattributes *Annotation*,RuntimeVisibleAnnotations,Signature
+-keep class org.simpleble.** { *; }
+-keep interface org.simpleble.** { *; }
+-keep enum org.simpleble.** { *; }
+-keepclassmembers class org.simpleble.** { *; }
+-dontwarn org.simpleble.**
+-keep class com.flying.plugin.ble.** { *; }

@@ -2,9 +2,12 @@ package com.flying.plugin.ble
 
 import android.Manifest
 import android.app.Activity
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
-import app.tauri.PermissionState
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -31,7 +34,6 @@ import org.simpleble.android.LocalCharacteristic
 import org.simpleble.android.LocalCharacteristicCapability
 import org.simpleble.android.LocalPeripheral
 import org.simpleble.android.Peripheral
-import org.simpleble.android.SimpleDroidBle
 import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
@@ -112,6 +114,11 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         private const val TAG = "BlePlugin"
         private const val DEFAULT_SIGNAL_TIMEOUT_MS = 65_000L
         private const val NOTIFY_CHUNK_DELAY_MS = 20L
+        private val REQUIRED_BLE_PERMISSIONS = arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.BLUETOOTH_ADVERTISE
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -129,18 +136,24 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val inboundAssembler = FrameAssembler()
 
     private fun hasAllBlePermissions(): Boolean {
-        return SimpleDroidBle.hasPermissions(activity) &&
-            SimpleDroidBle.hasPeripheralPermissions(activity)
+        return REQUIRED_BLE_PERMISSIONS.all { perm ->
+            ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
-    private fun buildPermissionStatus(): JSObject {
-        val granted = hasAllBlePermissions()
-        val btEnabled = try {
-            Adapter.isBluetoothEnabled()
+    private fun isBluetoothAdapterEnabled(): Boolean {
+        return try {
+            val manager = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            manager?.adapter?.isEnabled == true
         } catch (e: Exception) {
             Log.w(TAG, "Failed to query Bluetooth enabled state: ${e.message}")
             false
         }
+    }
+
+    private fun buildPermissionStatus(): JSObject {
+        val granted = hasAllBlePermissions()
+        val btEnabled = isBluetoothAdapterEnabled()
         return JSObject().apply {
             put("granted", granted)
             put("bluetoothEnabled", btEnabled)
@@ -158,8 +171,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(buildPermissionStatus())
             return
         }
-        if (getPermissionState("ble") == PermissionState.GRANTED && hasAllBlePermissions()) {
-            invoke.resolve(buildPermissionStatus())
+        if (!isPermissionDeclared("ble")) {
+            invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
             return
         }
         requestPermissionForAlias("ble", invoke, "blePermissionsCallback")
@@ -249,9 +262,9 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 }
 
                 invoke.resolve(JSObject())
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e(TAG, "Failed to start BLE service", e)
-                invoke.reject("Failed to start BLE service: ${e.message}")
+                invoke.reject("Failed to start BLE service: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
     }
