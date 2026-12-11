@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Box,
@@ -6,6 +6,7 @@ import {
   Card,
   CardActionArea,
   Chip,
+  CircularProgress,
   IconButton,
   LinearProgress,
   Paper,
@@ -13,55 +14,82 @@ import {
   Typography,
 } from "@mui/material";
 import {
+  Bluetooth as BluetoothIcon,
+  BluetoothSearching as BluetoothSearchingIcon,
   Close as CloseIcon,
-  DevicesOther as DeviceIcon,
   Computer as DesktopIcon,
+  DevicesOther as DeviceIcon,
   FolderOpen as FolderIcon,
   InsertDriveFile as FileIcon,
+  Refresh as RefreshIcon,
   Smartphone as MobileIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useSnackbar } from "../hooks";
-import type { PickedEntity } from "../types";
+import type {
+  NearbyDeviceKind,
+  NearbyPeerDto,
+  NearbySendStatusEvent,
+  NearbyServiceState,
+  PickedEntity,
+} from "../types";
 
-type NearbyTransfer =
-  | { status: "waiting" }
-  | { status: "transferring"; progress: number }
-  | { status: "completed" }
-  | { status: "rejected" }
-  | { status: "error"; message: string };
+type NearbyTransfer = {
+  status: NearbySendStatusEvent["status"];
+  progress: number;
+  channel: string | null;
+  message: string | null;
+};
 
-export interface NearbyPeer {
-  deviceId: string;
-  name: string;
-  kind: "desktop" | "mobile" | "unknown";
-  discovery: readonly ("BLE" | "LAN")[];
-  transfer?: NearbyTransfer;
+const deviceIcons: Record<NearbyDeviceKind, typeof DeviceIcon> = {
+  desktop: DesktopIcon,
+  mobile: MobileIcon,
+  unknown: DeviceIcon,
+};
+
+function basenameFromPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
-
-interface NearbyPageProps {
-  peers?: readonly NearbyPeer[];
-  onSend?: (deviceId: string, fileUri: string) => Promise<void>;
-}
-
-const deviceIcons = { desktop: DesktopIcon, mobile: MobileIcon, unknown: DeviceIcon };
 
 function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
-  const labels = {
+  const labels: Record<NearbyTransfer["status"], string> = {
     waiting: "Waiting for confirmation…",
+    connecting: "Connecting over LAN…",
     transferring: "Transferring…",
     completed: "Transfer complete",
     rejected: "Transfer declined",
     error: "Transfer failed",
   };
 
+  const channelLabel =
+    transfer.channel === "lan"
+      ? "LAN Direct"
+      : transfer.channel === "hotspot"
+        ? "Hotspot Direct"
+        : null;
+
   return (
     <Stack spacing={0.5} role="status">
-      <Typography variant="body2" color={transfer.status === "error" ? "error" : "text.secondary"}>
-        {labels[transfer.status]}
-        {transfer.status === "transferring" && ` ${transfer.progress}%`}
-        {transfer.status === "error" && `: ${transfer.message}`}
-      </Typography>
+      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+        <Typography
+          variant="body2"
+          color={transfer.status === "error" ? "error" : "text.secondary"}
+        >
+          {labels[transfer.status]}
+          {transfer.status === "transferring" && ` ${transfer.progress}%`}
+          {transfer.status === "error" &&
+            transfer.message &&
+            `: ${transfer.message}`}
+        </Typography>
+        {channelLabel && (
+          <Chip label={channelLabel} size="small" color="primary" variant="outlined" />
+        )}
+      </Stack>
+      {transfer.status === "connecting" && <LinearProgress />}
       {transfer.status === "transferring" && (
         <LinearProgress
           aria-label="Transfer progress"
@@ -73,22 +101,194 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   );
 }
 
-function NearbyPage({ peers, onSend }: NearbyPageProps) {
+function NearbyPage() {
+  const [serviceState, setServiceState] = useState<NearbyServiceState | null>(
+    null,
+  );
+  const [peers, setPeers] = useState<NearbyPeerDto[]>([]);
+  const [transfers, setTransfers] = useState<Record<string, NearbyTransfer>>(
+    {},
+  );
   const [selection, setSelection] = useState<PickedEntity | null>(null);
   const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [hoveredDeviceId, setHoveredDeviceId] = useState<string | null>(null);
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
+
+  const refreshState = useCallback(async () => {
+    try {
+      const state = await invoke<NearbyServiceState>("nearby_get_state");
+      setServiceState(state);
+      setPeers(state.peers);
+    } catch (error) {
+      console.error("Failed to fetch nearby state:", error);
+    }
+  }, []);
+
+  const handleStartNearby = useCallback(async () => {
+    setStarting(true);
+    try {
+      const state = await invoke<NearbyServiceState>("nearby_start");
+      setServiceState(state);
+      setPeers(state.peers);
+      showSnackbar("Nearby BLE discovery started", "success");
+    } catch (error) {
+      showSnackbar(`Failed to start Nearby: ${error}`, "error");
+      await refreshState();
+    } finally {
+      setStarting(false);
+    }
+  }, [refreshState, showSnackbar]);
+
+  const sendToPeer = useCallback(
+    async (deviceId: string, fileUri: string) => {
+      try {
+        await invoke<string>("nearby_send_to_peer", { deviceId, fileUri });
+      } catch (error) {
+        showSnackbar(`Nearby send failed: ${error}`, "error");
+      }
+    },
+    [showSnackbar],
+  );
+
+  useEffect(() => {
+    refreshState();
+
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    listen<NearbyPeerDto[]>("nearby-peers-updated", (event) => {
+      if (!active) return;
+      setPeers(event.payload);
+    }).then((unlisten) => {
+      if (active) unlisteners.push(unlisten);
+      else unlisten();
+    });
+
+    listen<NearbySendStatusEvent>("nearby-send-status", (event) => {
+      if (!active) return;
+      const evt = event.payload;
+      setTransfers((prev) => ({
+        ...prev,
+        [evt.deviceId]: {
+          status: evt.status,
+          progress: evt.progress ?? 0,
+          channel: evt.channel,
+          message: evt.message,
+        },
+      }));
+      if (evt.status === "completed") {
+        showSnackbar("Nearby transfer complete", "success");
+      } else if (evt.status === "rejected") {
+        showSnackbar("Receiver declined the transfer", "info");
+      } else if (evt.status === "error") {
+        showSnackbar(evt.message || "Nearby transfer failed", "error");
+      }
+    }).then((unlisten) => {
+      if (active) unlisteners.push(unlisten);
+      else unlisten();
+    });
+
+    // Desktop drag-and-drop support onto window or specific peer card
+    try {
+      const webview = getCurrentWebview();
+      webview
+        .onDragDropEvent((event) => {
+          if (!active) return;
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setIsDragging(true);
+            const pos = payload.position;
+            const dpr = window.devicePixelRatio || 1;
+            const x = pos.x / dpr;
+            const y = pos.y / dpr;
+            let hitId: string | null = null;
+            for (const [devId, el] of Object.entries(cardRefs.current)) {
+              if (!el) continue;
+              const rect = el.getBoundingClientRect();
+              if (
+                x >= rect.left &&
+                x <= rect.right &&
+                y >= rect.top &&
+                y <= rect.bottom
+              ) {
+                hitId = devId;
+                break;
+              }
+            }
+            setHoveredDeviceId(hitId);
+          } else if (payload.type === "leave") {
+            setIsDragging(false);
+            setHoveredDeviceId(null);
+          } else if (payload.type === "drop") {
+            setIsDragging(false);
+            const targetId = (() => {
+              const pos = payload.position;
+              const dpr = window.devicePixelRatio || 1;
+              const x = pos.x / dpr;
+              const y = pos.y / dpr;
+              for (const [devId, el] of Object.entries(cardRefs.current)) {
+                if (!el) continue;
+                const rect = el.getBoundingClientRect();
+                if (
+                  x >= rect.left &&
+                  x <= rect.right &&
+                  y >= rect.top &&
+                  y <= rect.bottom
+                ) {
+                  return devId;
+                }
+              }
+              return null;
+            })();
+            setHoveredDeviceId(null);
+
+            const firstPath = payload.paths?.[0];
+            if (!firstPath) return;
+            const entity: PickedEntity = {
+              pathOrUri: firstPath,
+              name: basenameFromPath(firstPath),
+            };
+            setSelection(entity);
+            if (targetId) {
+              void sendToPeer(targetId, entity.pathOrUri);
+            }
+          }
+        })
+        .then((unlisten) => {
+          if (active) unlisteners.push(unlisten);
+          else unlisten();
+        })
+        .catch(() => {
+          // Ignore on platforms where drag-drop events aren't supported
+        });
+    } catch {
+      // Ignore if webview API is unavailable
+    }
+
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [refreshState, sendToPeer, showSnackbar]);
 
   const pickOrSend = async (kind: "file" | "folder", deviceId?: string) => {
     setBusy(true);
     try {
       const item =
         (deviceId === undefined ? null : selection) ??
-        (await invoke<PickedEntity | null>(kind === "file" ? "pick_file" : "pick_folder"));
+        (await invoke<PickedEntity | null>(
+          kind === "file" ? "pick_file" : "pick_folder",
+        ));
       if (!item) return;
 
       setSelection(item);
-      if (deviceId !== undefined && onSend) {
-        await onSend(deviceId, item.pathOrUri);
+      if (deviceId !== undefined) {
+        await sendToPeer(deviceId, item.pathOrUri);
       }
     } catch (error) {
       showSnackbar(`Nearby: ${error}`, "error");
@@ -97,20 +297,102 @@ function NearbyPage({ peers, onSend }: NearbyPageProps) {
     }
   };
 
+  const isRunning = serviceState?.running ?? false;
+
   return (
     <Stack spacing={2}>
-      <Box>
-        <Typography variant="h6" component="h1">Nearby Transfer</Typography>
-        <Typography variant="body2" color="text.secondary">
-          Choose a file or folder, then select a nearby device to send it.
-        </Typography>
+      <Box
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 1,
+          flexWrap: "wrap",
+        }}
+      >
+        <Box>
+          <Typography variant="h6" component="h1">
+            Nearby Transfer
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {serviceState
+              ? `Visible as "${serviceState.deviceName}" via Bluetooth`
+              : "Discovering nearby Flying devices via Bluetooth…"}
+          </Typography>
+        </Box>
+        <Stack direction="row" spacing={1} alignItems="center">
+          <Chip
+            icon={
+              isRunning ? (
+                <BluetoothSearchingIcon fontSize="small" />
+              ) : (
+                <BluetoothIcon fontSize="small" />
+              )
+            }
+            label={isRunning ? "BLE Active" : "BLE Inactive"}
+            color={isRunning ? "primary" : "default"}
+            size="small"
+            variant={isRunning ? "filled" : "outlined"}
+          />
+          <IconButton
+            size="small"
+            onClick={refreshState}
+            title="Refresh status"
+            aria-label="Refresh status"
+          >
+            <RefreshIcon fontSize="small" />
+          </IconButton>
+        </Stack>
       </Box>
 
-      <Paper variant="outlined" sx={{ p: 2 }}>
+      {serviceState && !serviceState.running && (
+        <Alert
+          severity={serviceState.error ? "warning" : "info"}
+          action={
+            <Button
+              color="inherit"
+              size="small"
+              disabled={starting}
+              onClick={handleStartNearby}
+            >
+              {starting ? (
+                <CircularProgress size={16} color="inherit" />
+              ) : !serviceState.permissionsGranted ? (
+                "Grant Permissions"
+              ) : (
+                "Enable"
+              )}
+            </Button>
+          }
+        >
+          {!serviceState.permissionsGranted
+            ? "Bluetooth permissions are required to discover nearby devices."
+            : !serviceState.bluetoothEnabled
+              ? "Please turn on Bluetooth, then click Enable."
+              : serviceState.error
+                ? serviceState.error
+                : "Nearby discovery is currently paused."}
+        </Alert>
+      )}
+
+      <Paper
+        variant="outlined"
+        sx={{
+          p: 2,
+          borderStyle: isDragging && !hoveredDeviceId ? "dashed" : "solid",
+          borderColor:
+            isDragging && !hoveredDeviceId ? "primary.main" : "divider",
+          bgcolor:
+            isDragging && !hoveredDeviceId ? "action.hover" : "background.paper",
+        }}
+      >
         <Stack spacing={1}>
           <Stack direction="row" spacing={1} alignItems="center">
             <Typography noWrap title={selection?.name} sx={{ flex: 1 }}>
-              {selection?.name ?? "No file or folder selected"}
+              {selection?.name ??
+                (isDragging
+                  ? "Drop file here to select…"
+                  : "No file or folder selected")}
             </Typography>
             {selection && (
               <IconButton
@@ -124,10 +406,20 @@ function NearbyPage({ peers, onSend }: NearbyPageProps) {
             )}
           </Stack>
           <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
-            <Button variant="outlined" startIcon={<FileIcon />} disabled={busy} onClick={() => pickOrSend("file")}>
+            <Button
+              variant="outlined"
+              startIcon={<FileIcon />}
+              disabled={busy}
+              onClick={() => pickOrSend("file")}
+            >
               Select file
             </Button>
-            <Button variant="outlined" startIcon={<FolderIcon />} disabled={busy} onClick={() => pickOrSend("folder")}>
+            <Button
+              variant="outlined"
+              startIcon={<FolderIcon />}
+              disabled={busy}
+              onClick={() => pickOrSend("folder")}
+            >
               Select folder
             </Button>
           </Stack>
@@ -135,36 +427,70 @@ function NearbyPage({ peers, onSend }: NearbyPageProps) {
       </Paper>
 
       <Stack spacing={1}>
-        <Typography variant="subtitle1" component="h2">Nearby Devices</Typography>
-        {peers === undefined ? (
-          <Alert severity="info">Nearby discovery and direct transfer are not available yet.</Alert>
-        ) : peers.length === 0 ? (
-          <Alert severity="info">No nearby devices found.</Alert>
+        <Typography variant="subtitle1" component="h2">
+          Nearby Devices
+        </Typography>
+        {peers.length === 0 ? (
+          <Alert severity="info">
+            {isRunning
+              ? "Scanning for nearby Flying devices via Bluetooth…"
+              : "Enable Nearby discovery to see devices around you."}
+          </Alert>
         ) : (
           peers.map((peer) => {
-            const Icon = deviceIcons[peer.kind];
+            const Icon = deviceIcons[peer.kind] ?? DeviceIcon;
+            const transfer = transfers[peer.deviceId];
             const transferActive =
-              peer.transfer?.status === "waiting" || peer.transfer?.status === "transferring";
+              transfer?.status === "waiting" ||
+              transfer?.status === "connecting" ||
+              transfer?.status === "transferring";
+            const isDropTarget = hoveredDeviceId === peer.deviceId;
+
             return (
-              <Card key={peer.deviceId} variant="outlined">
+              <Card
+                key={peer.deviceId}
+                ref={(el) => {
+                  cardRefs.current[peer.deviceId] = el;
+                }}
+                variant="outlined"
+                sx={{
+                  borderColor: isDropTarget ? "primary.main" : undefined,
+                  borderWidth: isDropTarget ? 2 : 1,
+                  bgcolor: isDropTarget ? "action.hover" : undefined,
+                }}
+              >
                 <CardActionArea
-                  disabled={busy || transferActive || !onSend}
+                  disabled={busy || transferActive}
                   onClick={() => pickOrSend("file", peer.deviceId)}
                   sx={{ p: 2 }}
                 >
                   <Stack spacing={1}>
                     <Stack direction="row" spacing={1} alignItems="center">
                       <Icon color="primary" />
-                      <Typography noWrap title={peer.name}>{peer.name}</Typography>
+                      <Typography
+                        noWrap
+                        title={peer.name}
+                        sx={{ flex: 1, fontWeight: 500 }}
+                      >
+                        {peer.name}
+                      </Typography>
+                      <Chip
+                        label="BLE"
+                        size="small"
+                        variant="outlined"
+                        color="primary"
+                      />
                     </Stack>
-                    <Stack direction="row" spacing={0.5}>
-                      {peer.discovery.map((source) => <Chip key={source} label={source} size="small" />)}
-                    </Stack>
+                    {isDropTarget && (
+                      <Typography variant="caption" color="primary">
+                        Drop to send directly to {peer.name}
+                      </Typography>
+                    )}
                   </Stack>
                 </CardActionArea>
-                {peer.transfer && (
+                {transfer && (
                   <Box sx={{ px: 2, pb: 2 }}>
-                    <TransferStatus transfer={peer.transfer} />
+                    <TransferStatus transfer={transfer} />
                   </Box>
                 )}
               </Card>

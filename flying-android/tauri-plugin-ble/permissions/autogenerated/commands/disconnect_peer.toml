@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-disconnect-peer"
+description = "Enables the disconnect_peer command without any pre-configured scope."
+commands.allow = ["disconnect_peer"]
+
+[[permission]]
+identifier = "deny-disconnect-peer"
+description = "Denies the disconnect_peer command without any pre-configured scope."
+commands.deny = ["disconnect_peer"]

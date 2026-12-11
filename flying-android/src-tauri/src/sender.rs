@@ -127,7 +127,7 @@ pub async fn send_file(
 }
 
 #[cfg(target_os = "android")]
-async fn run_send_android(
+pub(crate) async fn run_send_android(
     app: &tauri::AppHandle,
     uri: &FileUri,
     password: &str,

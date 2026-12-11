@@ -35,3 +35,53 @@ export type ConnectionConfig =
   | ListenConfig
   | RelayListenConfig
   | RelayDialConfig;
+
+export type NearbyDeviceKind = "desktop" | "mobile" | "unknown";
+
+export interface NearbyPeerDto {
+  deviceId: string;
+  name: string;
+  kind: NearbyDeviceKind;
+  bleAddress: string;
+  rssi: number;
+}
+
+export interface NearbyServiceState {
+  enabled: boolean;
+  running: boolean;
+  deviceId: string;
+  deviceName: string;
+  bluetoothEnabled: boolean;
+  permissionsGranted: boolean;
+  peers: NearbyPeerDto[];
+  error: string | null;
+}
+
+export interface IncomingTransferRequest {
+  requestId: string;
+  senderDeviceId: string;
+  senderName: string;
+  senderOs: string;
+  fileName: string;
+  totalSize: number;
+  isFolder: boolean;
+}
+
+export interface NearbySendStatusEvent {
+  deviceId: string;
+  requestId: string;
+  status: "waiting" | "connecting" | "transferring" | "completed" | "rejected" | "error";
+  progress: number | null;
+  channel: string | null;
+  message: string | null;
+}
+
+export interface NearbyReceiveStatusEvent {
+  requestId: string;
+  senderName: string;
+  fileName: string;
+  status: "connecting" | "transferring" | "completed" | "rejected" | "error";
+  progress: number | null;
+  channel: string | null;
+  message: string | null;
+}

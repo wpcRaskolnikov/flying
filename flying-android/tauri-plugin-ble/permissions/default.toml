@@ -1,3 +1,12 @@
 [default]
-description = "Default permissions for the plugin"
-permissions = ["allow-ping"]
+description = "Default permissions for the BLE plugin"
+permissions = [
+    "allow-check-permissions",
+    "allow-request-permissions",
+    "allow-start",
+    "allow-stop",
+    "allow-get-discovered-peers",
+    "allow-send-signal",
+    "allow-disconnect-peer",
+    "allow-reply-signal",
+]

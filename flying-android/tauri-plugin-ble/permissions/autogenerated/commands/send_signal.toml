@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-send-signal"
+description = "Enables the send_signal command without any pre-configured scope."
+commands.allow = ["send_signal"]
+
+[[permission]]
+identifier = "deny-send-signal"
+description = "Denies the send_signal command without any pre-configured scope."
+commands.deny = ["send_signal"]

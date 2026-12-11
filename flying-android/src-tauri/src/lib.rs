@@ -1,6 +1,7 @@
 mod collab_server;
 mod discovery;
 mod file_picker;
+mod nearby;
 mod receiver;
 mod room_manager;
 mod sender;
@@ -38,6 +39,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_android_fs::init())
+        .plugin(tauri_plugin_ble::init())
+        .setup(|app| {
+            nearby::setup(app.handle());
+            Ok(())
+        })
         .manage(SendState::default())
         .manage(ReceiveState::default())
         .manage(CollabServerState::default())
@@ -53,6 +59,12 @@ pub fn run() {
             utils::get_default_folder,
             collab_server::start_collab_server,
             collab_server::stop_collab_server,
+            nearby::nearby_get_state,
+            nearby::nearby_start,
+            nearby::nearby_stop,
+            nearby::nearby_update_config,
+            nearby::nearby_send_to_peer,
+            nearby::respond_incoming_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

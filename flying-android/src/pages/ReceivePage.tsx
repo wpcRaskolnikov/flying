@@ -1,26 +1,6 @@
 import { useState, useEffect, useRef } from "react";
-import {
-  Box,
-  Button,
-  Stack,
-  TextField,
-  Autocomplete,
-  Select,
-  MenuItem,
-  FormControl,
-  InputLabel,
-  Typography,
-  LinearProgress,
-  IconButton,
-} from "@mui/material";
-import {
-  Download as DownloadIcon,
-  ContentCopy as CopyIcon,
-  Folder as FolderIcon,
-  Autorenew as AutorenewIcon,
-  Stop as StopIcon,
-  Delete as DeleteIcon,
-} from "@mui/icons-material";
+import { Box, TextField, IconButton } from "@mui/material";
+import FolderIcon from "@mui/icons-material/Folder";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -28,6 +8,7 @@ import { useAtomValue } from "jotai";
 import { portAtom } from "../store";
 import { useSnackbar, useInputHistory } from "../hooks";
 import type { ConnectionConfig, TransferStatus, PickedEntity } from "../types";
+import TransferForm from "./TransferForm";
 
 function ReceivePage() {
   const [outputDirUri, setOutputDirUri] = useState<string>("");
@@ -213,7 +194,22 @@ function ReceivePage() {
   };
 
   return (
-    <Stack spacing={2}>
+    <TransferForm
+      direction="receive"
+      password={password}
+      onPasswordChange={setPassword}
+      onGeneratePassword={generatePassword}
+      onCopyPassword={handleCopyPassword}
+      config={config}
+      setConfig={setConfig}
+      connectIpHistory={connectIpHistory}
+      relayAddrHistory={relayAddrHistory}
+      busy={isReceiving}
+      status={status}
+      progress={progress}
+      onStart={handleReceive}
+      onStop={handleCancelReceive}
+    >
       <Box sx={{ display: "flex", gap: 1 }}>
         <TextField
           fullWidth
@@ -238,221 +234,7 @@ function ReceivePage() {
           <FolderIcon />
         </IconButton>
       </Box>
-
-      <Box sx={{ display: "flex", gap: 1 }}>
-        <TextField
-          fullWidth
-          label="Password"
-          placeholder="Enter or generate password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          disabled={isReceiving}
-          type="text"
-        />
-        <IconButton
-          onClick={generatePassword}
-          color="primary"
-          disabled={isReceiving}
-          title="Generate password"
-        >
-          <AutorenewIcon />
-        </IconButton>
-        <IconButton
-          onClick={handleCopyPassword}
-          color="primary"
-          title="Copy password"
-        >
-          <CopyIcon />
-        </IconButton>
-      </Box>
-
-      <FormControl fullWidth disabled={isReceiving}>
-        <InputLabel>Connection Mode</InputLabel>
-        <Select
-          value={config.mode}
-          label="Connection Mode"
-          onChange={(e) => {
-            const mode = e.target.value;
-            switch (mode) {
-              case "connect":
-                setConfig({ mode, connectIp: "" });
-                break;
-              case "listen":
-                setConfig({ mode });
-                break;
-              case "relay_listen":
-                setConfig({ mode, relayAddr: "", peerId: "" });
-                break;
-              case "relay_dial":
-                setConfig({ mode, relayAddr: "", remotePeerId: "" });
-                break;
-            }
-          }}
-        >
-          <MenuItem value="listen">Listen</MenuItem>
-          <MenuItem value="connect">Connect</MenuItem>
-          <MenuItem value="relay_listen">Relay Listen</MenuItem>
-          <MenuItem value="relay_dial">Relay Dial</MenuItem>
-        </Select>
-      </FormControl>
-
-      {config.mode === "connect" && (
-        <Autocomplete
-          freeSolo
-          options={connectIpHistory.history}
-          value={config.connectIp}
-          onInputChange={(_, newValue) =>
-            setConfig((prev) => ({ ...prev, connectIp: newValue }))
-          }
-          disabled={isReceiving}
-          renderOption={(props, option) => (
-            <Box
-              component="li"
-              {...props}
-              key={option}
-              sx={{ display: "flex", alignItems: "center" }}
-            >
-              <span style={{ flexGrow: 1 }}>{option}</span>
-              <IconButton
-                size="small"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  connectIpHistory.removeFromHistory(option);
-                }}
-              >
-                <DeleteIcon fontSize="small" />
-              </IconButton>
-            </Box>
-          )}
-          renderInput={(params) => (
-            <TextField
-              {...params}
-              fullWidth
-              label="Target IP Address"
-              placeholder="e.g., 192.168.1.100"
-            />
-          )}
-        />
-      )}
-
-      {(config.mode === "relay_listen" || config.mode === "relay_dial") && (
-        <Autocomplete
-          freeSolo
-          options={relayAddrHistory.history}
-          value={config.relayAddr}
-          onInputChange={(_, newValue) =>
-            setConfig((prev) => ({ ...prev, relayAddr: newValue }))
-          }
-          disabled={isReceiving}
-          renderOption={(props, option) => (
-            <Box
-              component="li"
-              {...props}
-              key={option}
-              sx={{ display: "flex", alignItems: "center" }}
-            >
-              <span style={{ flexGrow: 1 }}>{option}</span>
-              <IconButton
-                size="small"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  relayAddrHistory.removeFromHistory(option);
-                }}
-              >
-                <DeleteIcon fontSize="small" />
-              </IconButton>
-            </Box>
-          )}
-          renderInput={(params) => (
-            <TextField
-              {...params}
-              fullWidth
-              label="Relay Address"
-              placeholder="e.g., /ip4/1.2.3.4/tcp/4001/p2p/12D3K..."
-            />
-          )}
-        />
-      )}
-
-      {config.mode === "relay_dial" && (
-        <TextField
-          fullWidth
-          label="Remote Peer ID"
-          placeholder="e.g., 12D3KooW..."
-          value={config.remotePeerId}
-          onChange={(e) =>
-            setConfig((prev) => ({ ...prev, remotePeerId: e.target.value }))
-          }
-          disabled={isReceiving}
-        />
-      )}
-
-      {config.mode === "relay_listen" && (
-        <Box sx={{ display: "flex", gap: 1 }}>
-          <TextField
-            fullWidth
-            label="Your Peer ID"
-            value={config.peerId}
-            placeholder="Waiting for peer ID..."
-            slotProps={{
-              input: {
-                readOnly: true,
-              },
-            }}
-            title={config.peerId}
-          />
-          <IconButton
-            onClick={async () => {
-              try {
-                await writeText(config.peerId);
-                showSnackbar("Peer ID copied to clipboard", "success");
-              } catch (error) {
-                console.error("Failed to copy peer ID:", error);
-                showSnackbar("Failed to copy peer ID", "error");
-              }
-            }}
-            color="primary"
-            title="Copy Peer ID"
-          >
-            <CopyIcon />
-          </IconButton>
-        </Box>
-      )}
-
-      {status && (
-        <Box>
-          <Typography variant="body2" color="primary" sx={{ mb: 1 }}>
-            {status}
-          </Typography>
-          {progress > 0 && (
-            <LinearProgress variant="determinate" value={progress} />
-          )}
-        </Box>
-      )}
-
-      {!isReceiving ? (
-        <Button
-          fullWidth
-          variant="contained"
-          size="large"
-          startIcon={<DownloadIcon />}
-          onClick={handleReceive}
-        >
-          START RECEIVING
-        </Button>
-      ) : (
-        <Button
-          fullWidth
-          variant="contained"
-          size="large"
-          color="error"
-          startIcon={<StopIcon />}
-          onClick={handleCancelReceive}
-        >
-          STOP
-        </Button>
-      )}
-    </Stack>
+    </TransferForm>
   );
 }
 

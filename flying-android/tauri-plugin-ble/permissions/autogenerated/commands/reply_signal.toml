@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-reply-signal"
+description = "Enables the reply_signal command without any pre-configured scope."
+commands.allow = ["reply_signal"]
+
+[[permission]]
+identifier = "deny-reply-signal"
+description = "Denies the reply_signal command without any pre-configured scope."
+commands.deny = ["reply_signal"]

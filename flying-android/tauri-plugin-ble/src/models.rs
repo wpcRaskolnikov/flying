@@ -1,13 +1,95 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize)]
+pub const EVENT_PEER_DISCOVERED: &str = "ble://peer-discovered";
+pub const EVENT_SIGNAL_RECEIVED: &str = "ble://signal-received";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PingRequest {
-    pub value: Option<String>,
+pub enum DeviceKind {
+    #[default]
+    Unknown,
+    Desktop,
+    Mobile,
+}
+
+impl DeviceKind {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            DeviceKind::Unknown => 0,
+            DeviceKind::Desktop => 1,
+            DeviceKind::Mobile => 2,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => DeviceKind::Desktop,
+            2 => DeviceKind::Mobile,
+            _ => DeviceKind::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDeviceInfo {
+    /// 8-character lowercase hex identifier (4 bytes), persisted per installation.
+    pub device_id: String,
+    /// Human-readable device nickname.
+    pub name: String,
+    pub device_kind: DeviceKind,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlePeer {
+    pub device_id: String,
+    pub name: String,
+    pub device_kind: DeviceKind,
+    /// Platform-specific BLE address or identifier used to establish a GATT connection.
+    pub ble_address: String,
+    pub rssi: i16,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PingResponse {
-    pub value: Option<String>,
+pub struct PermissionStatus {
+    pub granted: bool,
+    pub bluetooth_enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendSignalRequest {
+    pub ble_address: String,
+    pub payload: String,
+    /// Timeout waiting for a framed notification response, in milliseconds (default: 65000).
+    pub timeout_ms: Option<u64>,
+    /// When true, keep the GATT session open after receiving the response so follow-up
+    /// signaling (e.g., SoftAP fallback) can reuse it without reconnecting BLE.
+    pub keep_alive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalResponse {
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisconnectPeerRequest {
+    pub ble_address: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplySignalRequest {
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingSignalEvent {
+    pub payload: String,
 }
