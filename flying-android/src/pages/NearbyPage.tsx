@@ -21,12 +21,14 @@ import {
   DevicesOther as DeviceIcon,
   FolderOpen as FolderIcon,
   InsertDriveFile as FileIcon,
+  NotificationsNone as NotificationsIcon,
   Refresh as RefreshIcon,
   Smartphone as MobileIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { platform } from "@tauri-apps/plugin-os";
 import { useSnackbar } from "../hooks";
 import type {
   NearbyDeviceKind,
@@ -110,6 +112,13 @@ function NearbyPage() {
   const [starting, setStarting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [hoveredDeviceId, setHoveredDeviceId] = useState<string | null>(null);
+  const [isAndroid] = useState(() => {
+    try {
+      return platform() === "android";
+    } catch {
+      return false;
+    }
+  });
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
 
@@ -137,6 +146,26 @@ function NearbyPage() {
       setStarting(false);
     }
   }, [refreshState, showSnackbar]);
+
+  const handleRequestNotifications = useCallback(async () => {
+    try {
+      const state = await invoke<NearbyServiceState>(
+        "nearby_request_notifications",
+      );
+      setServiceState(state);
+      setPeers(state.peers);
+    } catch (error) {
+      showSnackbar(`Failed to open notification settings: ${error}`, "error");
+    }
+  }, [showSnackbar]);
+
+  const handleOpenNotificationSettings = useCallback(async () => {
+    try {
+      await invoke("nearby_open_notification_settings");
+    } catch (error) {
+      showSnackbar(`Failed to open notification settings: ${error}`, "error");
+    }
+  }, [showSnackbar]);
 
   const sendToPeer = useCallback(
     async (deviceId: string, fileUri: string) => {
@@ -264,8 +293,16 @@ function NearbyPage() {
       // Ignore if webview API is unavailable
     }
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshState();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -330,6 +367,16 @@ function NearbyPage() {
             size="small"
             variant={isRunning ? "filled" : "outlined"}
           />
+          {isAndroid && (
+            <IconButton
+              size="small"
+              onClick={handleOpenNotificationSettings}
+              title="Background notification & banner settings"
+              aria-label="Background notification settings"
+            >
+              <NotificationsIcon fontSize="small" />
+            </IconButton>
+          )}
           <IconButton
             size="small"
             onClick={refreshState}
@@ -370,6 +417,27 @@ function NearbyPage() {
                 : "Nearby discovery is currently paused."}
         </Alert>
       )}
+
+      {isAndroid &&
+        serviceState &&
+        serviceState.running &&
+        !serviceState.notificationsGranted && (
+          <Alert
+            severity="info"
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                onClick={handleRequestNotifications}
+              >
+                Enable
+              </Button>
+            }
+          >
+            Enable notifications (and floating banners) to receive transfer
+            prompts in the background.
+          </Alert>
+        )}
 
       <Paper
         variant="outlined"

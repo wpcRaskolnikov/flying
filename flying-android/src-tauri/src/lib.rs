@@ -65,6 +65,8 @@ pub fn run() {
             nearby::nearby_stop,
             nearby::nearby_update_config,
             nearby::nearby_send_to_peer,
+            nearby::nearby_request_notifications,
+            nearby::nearby_open_notification_settings,
             nearby::respond_incoming_transfer,
         ])
         .run(tauri::generate_context!())

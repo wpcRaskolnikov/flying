@@ -57,6 +57,8 @@ pub struct BlePeer {
 pub struct PermissionStatus {
     pub granted: bool,
     pub bluetooth_enabled: bool,
+    #[serde(default)]
+    pub notifications_granted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

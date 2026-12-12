@@ -53,6 +53,7 @@ export interface NearbyServiceState {
   deviceName: string;
   bluetoothEnabled: boolean;
   permissionsGranted: boolean;
+  notificationsGranted: boolean;
   peers: NearbyPeerDto[];
   error: string | null;
 }

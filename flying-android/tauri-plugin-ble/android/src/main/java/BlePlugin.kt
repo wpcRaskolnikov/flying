@@ -33,6 +33,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.provider.Settings
 import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -515,9 +516,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private fun buildPermissionStatus(): JSObject {
         val granted = hasAllBlePermissions()
         val btEnabled = isBluetoothAdapterEnabled()
+        val notificationsGranted = hasNotificationPermission() &&
+            NotificationManagerCompat.from(activity).areNotificationsEnabled()
         return JSObject().apply {
             put("granted", granted)
             put("bluetoothEnabled", btEnabled)
+            put("notificationsGranted", notificationsGranted)
         }
     }
 
@@ -566,26 +570,57 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun requestBlePermissions(invoke: Invoke) {
+        val needBle = !hasAllBlePermissions()
         val needNearbyWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasHotspotHostPermission()
         val needNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()
-        if (hasAllBlePermissions() && !needNearbyWifi && !needNotifications) {
+        if (!needBle && !needNearbyWifi && !needNotifications) {
             invoke.resolve(buildPermissionStatus())
             return
         }
-        if (!isPermissionDeclared("ble")) {
-            invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
-            return
+        val aliases = mutableListOf<String>()
+        if (needBle) {
+            if (!isPermissionDeclared("ble")) {
+                invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
+                return
+            }
+            aliases.add("ble")
         }
-        val aliases = mutableListOf("ble")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (isPermissionDeclared("wifi_nearby")) {
+            if (needNearbyWifi && isPermissionDeclared("wifi_nearby")) {
                 aliases.add("wifi_nearby")
             }
-            if (isPermissionDeclared("notifications")) {
+            if (needNotifications && isPermissionDeclared("notifications")) {
                 aliases.add("notifications")
             }
         }
+        if (aliases.isEmpty()) {
+            invoke.resolve(buildPermissionStatus())
+            return
+        }
         requestPermissionForAliases(aliases.toTypedArray(), invoke, "blePermissionsCallback")
+    }
+
+    @Command
+    fun openNotificationSettings(invoke: Invoke) {
+        ensureIncomingNotificationChannel()
+        try {
+            val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, INCOMING_CHANNEL_ID)
+            }
+            activity.startActivity(intent)
+            invoke.resolve(JSObject())
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                }
+                activity.startActivity(fallback)
+                invoke.resolve(JSObject())
+            } catch (e: Exception) {
+                invoke.reject("Failed to open notification settings: ${e.message}")
+            }
+        }
     }
 
     @PermissionCallback
@@ -845,6 +880,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     return@launch
                 }
 
+                ensureIncomingNotificationChannel()
                 stopInternal()
 
                 lifecycleMutex.withLock {

@@ -132,6 +132,7 @@ pub struct NearbyServiceState {
     pub device_name: String,
     pub bluetooth_enabled: bool,
     pub permissions_granted: bool,
+    pub notifications_granted: bool,
     pub peers: Vec<NearbyPeerDto>,
     pub error: Option<String>,
 }
@@ -393,6 +394,10 @@ pub fn setup(app: &AppHandle) {
         }
         match app_auto.ble().check_permissions().await {
             Ok(perm) if perm.granted && perm.bluetooth_enabled => {
+                #[cfg(target_os = "android")]
+                if !perm.notifications_granted {
+                    let _ = app_auto.ble().request_permissions().await;
+                }
                 if let Err(e) = start_ble_internal(&app_auto, &state_auto, false).await {
                     warn!("Nearby BLE auto-start failed: {e}");
                 }
@@ -495,6 +500,40 @@ pub async fn nearby_update_config(
     }
 
     build_service_state(&app, state.inner()).await
+}
+
+#[tauri::command]
+pub async fn nearby_request_notifications(
+    app: AppHandle,
+    state: State<'_, Arc<NearbyState>>,
+) -> Result<NearbyServiceState, String> {
+    #[cfg(target_os = "android")]
+    {
+        match app.ble().request_permissions().await {
+            Ok(perm) if !perm.notifications_granted => {
+                let _ = app.ble().open_notification_settings().await;
+            }
+            Err(_) => {
+                let _ = app.ble().open_notification_settings().await;
+            }
+            Ok(_) => {}
+        }
+    }
+    build_service_state(&app, state.inner()).await
+}
+
+#[tauri::command]
+pub async fn nearby_open_notification_settings(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        app.ble()
+            .open_notification_settings()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
 }
 
 #[tauri::command]
@@ -643,6 +682,7 @@ async fn build_service_state(
         device_name,
         bluetooth_enabled: perm.bluetooth_enabled,
         permissions_granted: perm.granted,
+        notifications_granted: perm.notifications_granted,
         peers,
         error,
     })
