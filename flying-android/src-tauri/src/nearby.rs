@@ -30,8 +30,8 @@ const KEY_DEVICE_ID: &str = "nearby_device_id";
 const KEY_DEVICE_NAME: &str = "nearby_device_name";
 const KEY_NEARBY_ENABLED: &str = "nearby_enabled";
 
-const PEER_TTL: Duration = Duration::from_secs(45);
-const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const PEER_TTL: Duration = Duration::from_secs(15);
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const HOTSPOT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
