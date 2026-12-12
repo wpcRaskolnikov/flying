@@ -3,6 +3,10 @@ package com.flying.plugin.ble
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -16,6 +20,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -29,7 +34,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -93,6 +101,33 @@ class JoinHotspotArgs {
     var password: String = ""
     var timeoutMs: Long? = null
 }
+
+@InvokeArg
+class ShowIncomingPromptArgs {
+    var requestId: String = ""
+    var senderName: String = ""
+    var senderOs: String = ""
+    var fileName: String = ""
+    var totalSize: Long = 0L
+    var isFolder: Boolean = false
+    var timeoutMs: Long = 60_000L
+}
+
+@InvokeArg
+class DismissIncomingPromptArgs {
+    var requestId: String = ""
+}
+
+private data class PendingIncomingPrompt(
+    val requestId: String,
+    val senderName: String,
+    val senderOs: String,
+    val fileName: String,
+    val totalSize: Long,
+    val isFolder: Boolean,
+    val timeoutMs: Long,
+    val notificationId: Int
+)
 
 private data class PeerRecord(
     val deviceId: String,
@@ -351,6 +386,12 @@ private class ActiveCentralSession(
                 Manifest.permission.ACCESS_FINE_LOCATION
             ],
             alias = "wifi_location"
+        ),
+        Permission(
+            strings = [
+                Manifest.permission.POST_NOTIFICATIONS
+            ],
+            alias = "notifications"
         )
     ]
 )
@@ -359,6 +400,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         private const val TAG = "BlePlugin"
         private const val DEFAULT_SIGNAL_TIMEOUT_MS = 65_000L
         private const val RESPONSE_POLL_INTERVAL_MS = 200L
+        private const val INCOMING_CHANNEL_ID = "flying_nearby_incoming"
+        const val ACTION_ACCEPT_INCOMING = "com.flying.plugin.ble.ACTION_ACCEPT_INCOMING"
+        const val ACTION_DECLINE_INCOMING = "com.flying.plugin.ble.ACTION_DECLINE_INCOMING"
+        const val ACTION_OPEN_INCOMING = "com.flying.plugin.ble.ACTION_OPEN_INCOMING"
+        const val EXTRA_REQUEST_ID = "extra_request_id"
+        const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         private val SERVICE_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_SERVICE_UUID)
         private val WRITE_CHAR_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
         private val READ_CHAR_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
@@ -367,6 +414,17 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             Manifest.permission.BLUETOOTH_CONNECT,
             Manifest.permission.BLUETOOTH_ADVERTISE
         )
+
+        @Volatile
+        private var activeInstance: BlePlugin? = null
+
+        fun handleExternalDecision(requestId: String, accepted: Boolean) {
+            activeInstance?.resolveIncomingPrompt(requestId, accepted)
+        }
+    }
+
+    init {
+        activeInstance = this
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -394,6 +452,13 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val hotspotLock = Any()
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    // Native incoming transfer confirmation state (foreground AlertDialog + background Heads-up Notification)
+    @Volatile
+    private var isForeground: Boolean = true
+    private val promptLock = Any()
+    private var pendingPrompt: PendingIncomingPrompt? = null
+    private var activeDialog: AlertDialog? = null
 
     private val nativeScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult?) {
@@ -425,6 +490,16 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             Manifest.permission.ACCESS_FINE_LOCATION
         }
         return ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return true
+        }
+        return ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun isBluetoothAdapterEnabled(): Boolean {
@@ -492,7 +567,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun requestBlePermissions(invoke: Invoke) {
         val needNearbyWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasHotspotHostPermission()
-        if (hasAllBlePermissions() && !needNearbyWifi) {
+        val needNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()
+        if (hasAllBlePermissions() && !needNearbyWifi && !needNotifications) {
             invoke.resolve(buildPermissionStatus())
             return
         }
@@ -500,11 +576,16 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isPermissionDeclared("wifi_nearby")) {
-            requestPermissionForAliases(arrayOf("ble", "wifi_nearby"), invoke, "blePermissionsCallback")
-        } else {
-            requestPermissionForAlias("ble", invoke, "blePermissionsCallback")
+        val aliases = mutableListOf("ble")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (isPermissionDeclared("wifi_nearby")) {
+                aliases.add("wifi_nearby")
+            }
+            if (isPermissionDeclared("notifications")) {
+                aliases.add("notifications")
+            }
         }
+        requestPermissionForAliases(aliases.toTypedArray(), invoke, "blePermissionsCallback")
     }
 
     @PermissionCallback
@@ -979,8 +1060,339 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    @Command
+    fun showIncomingPrompt(invoke: Invoke) {
+        val args = invoke.parseArgs(ShowIncomingPromptArgs::class.java)
+        val notificationId = (args.requestId.hashCode() and 0x7fffffff).coerceAtLeast(1000)
+        val prompt = PendingIncomingPrompt(
+            requestId = args.requestId,
+            senderName = args.senderName,
+            senderOs = args.senderOs,
+            fileName = args.fileName,
+            totalSize = args.totalSize,
+            isFolder = args.isFolder,
+            timeoutMs = args.timeoutMs.coerceAtLeast(5_000L),
+            notificationId = notificationId
+        )
+
+        dismissPromptUi(null)
+
+        if (isForeground && !activity.isFinishing && !activity.isDestroyed) {
+            synchronized(promptLock) {
+                pendingPrompt = prompt
+            }
+            showNativeAlertDialog(prompt)
+            invoke.resolve(JSObject().apply { put("shown", true) })
+            return
+        }
+
+        val posted = postIncomingHeadsUpNotification(prompt)
+        if (posted) {
+            synchronized(promptLock) {
+                pendingPrompt = prompt
+            }
+        }
+        invoke.resolve(JSObject().apply { put("shown", posted) })
+    }
+
+    @Command
+    fun dismissIncomingPrompt(invoke: Invoke) {
+        val args = invoke.parseArgs(DismissIncomingPromptArgs::class.java)
+        dismissPromptUi(args.requestId.takeIf { it.isNotEmpty() })
+        invoke.resolve(JSObject())
+    }
+
+    private fun ensureIncomingNotificationChannel() {
+        val manager = activity.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        if (manager.getNotificationChannel(INCOMING_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            INCOMING_CHANNEL_ID,
+            "Nearby Incoming Transfers",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Confirmation prompts for incoming Nearby file transfers"
+            enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun formatByteSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var idx = 0
+        while (value >= 1024.0 && idx < units.lastIndex) {
+            value /= 1024.0
+            idx += 1
+        }
+        return if (idx == 0) "${value.toLong()} B" else String.format(java.util.Locale.US, "%.1f %s", value, units[idx])
+    }
+
+    private fun formatPromptMessage(prompt: PendingIncomingPrompt): String {
+        val kindLabel = if (prompt.isFolder) "folder" else "file"
+        val sizeStr = formatByteSize(prompt.totalSize)
+        val osSuffix = if (prompt.senderOs.isNotBlank()) " (${prompt.senderOs})" else ""
+        val sizeSuffix = if (sizeStr.isNotEmpty()) " ($sizeStr)" else ""
+        return "${prompt.senderName}$osSuffix wants to send $kindLabel:\n\n${prompt.fileName}$sizeSuffix"
+    }
+
+    private fun showNativeAlertDialog(prompt: PendingIncomingPrompt) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) {
+                postIncomingHeadsUpNotification(prompt)
+                return@runOnUiThread
+            }
+            val current = synchronized(promptLock) { pendingPrompt }
+            if (current == null || current.requestId != prompt.requestId) {
+                return@runOnUiThread
+            }
+            try {
+                NotificationManagerCompat.from(activity).cancel(prompt.notificationId)
+            } catch (_: Exception) {
+            }
+            synchronized(promptLock) {
+                try {
+                    activeDialog?.dismiss()
+                } catch (_: Exception) {
+                }
+                activeDialog = null
+            }
+
+            val dialog = AlertDialog.Builder(activity)
+                .setTitle("Incoming Nearby Transfer")
+                .setMessage(formatPromptMessage(prompt))
+                .setPositiveButton("Accept") { _, _ ->
+                    resolveIncomingPrompt(prompt.requestId, true)
+                }
+                .setNegativeButton("Decline") { _, _ ->
+                    resolveIncomingPrompt(prompt.requestId, false)
+                }
+                .setOnCancelListener {
+                    resolveIncomingPrompt(prompt.requestId, false)
+                }
+                .create()
+
+            synchronized(promptLock) {
+                activeDialog = dialog
+            }
+            dialog.show()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun postIncomingHeadsUpNotification(prompt: PendingIncomingPrompt): Boolean {
+        if (!hasNotificationPermission()) {
+            Log.w(TAG, "Cannot post incoming transfer notification: POST_NOTIFICATIONS not granted")
+            return false
+        }
+        val nmCompat = NotificationManagerCompat.from(activity)
+        if (!nmCompat.areNotificationsEnabled()) {
+            Log.w(TAG, "Cannot post incoming transfer notification: notifications disabled by user")
+            return false
+        }
+
+        return try {
+            ensureIncomingNotificationChannel()
+
+            val openIntent = Intent(activity, activity::class.java).apply {
+                action = ACTION_OPEN_INCOMING
+                putExtra(EXTRA_REQUEST_ID, prompt.requestId)
+                putExtra(EXTRA_NOTIFICATION_ID, prompt.notificationId)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            val openPendingIntent = PendingIntent.getActivity(
+                activity,
+                prompt.notificationId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            // Accept brings MainActivity to the foreground so Android SoftAP / WifiNetworkSpecifier
+            // can run without background activity restrictions, and immediately accepts the transfer.
+            val acceptIntent = Intent(activity, activity::class.java).apply {
+                action = ACTION_ACCEPT_INCOMING
+                putExtra(EXTRA_REQUEST_ID, prompt.requestId)
+                putExtra(EXTRA_NOTIFICATION_ID, prompt.notificationId)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            val acceptPendingIntent = PendingIntent.getActivity(
+                activity,
+                prompt.notificationId + 1,
+                acceptIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            // Decline runs in the background via BroadcastReceiver without interrupting the user's current app.
+            val declineIntent = Intent(activity, IncomingTransferActionReceiver::class.java).apply {
+                action = ACTION_DECLINE_INCOMING
+                putExtra(EXTRA_REQUEST_ID, prompt.requestId)
+                putExtra(EXTRA_NOTIFICATION_ID, prompt.notificationId)
+            }
+            val declinePendingIntent = PendingIntent.getBroadcast(
+                activity,
+                prompt.notificationId + 2,
+                declineIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val kindLabel = if (prompt.isFolder) "Folder" else "File"
+            val sizeStr = formatByteSize(prompt.totalSize)
+            val shortText = if (sizeStr.isNotEmpty()) {
+                "$kindLabel: ${prompt.fileName} ($sizeStr)"
+            } else {
+                "$kindLabel: ${prompt.fileName}"
+            }
+
+            val smallIcon = if (activity.applicationInfo.icon != 0) {
+                activity.applicationInfo.icon
+            } else {
+                android.R.drawable.stat_sys_download
+            }
+
+            val notification = NotificationCompat.Builder(activity, INCOMING_CHANNEL_ID)
+                .setSmallIcon(smallIcon)
+                .setContentTitle("Incoming Transfer from ${prompt.senderName}")
+                .setContentText(shortText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(formatPromptMessage(prompt)))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(false)
+                .setTimeoutAfter(prompt.timeoutMs)
+                .setContentIntent(openPendingIntent)
+                .setDeleteIntent(declinePendingIntent)
+                .addAction(0, "Decline", declinePendingIntent)
+                .addAction(0, "Accept", acceptPendingIntent)
+                .build()
+
+            nmCompat.notify(prompt.notificationId, notification)
+            Log.i(TAG, "Posted heads-up incoming transfer notification id=${prompt.notificationId} req=${prompt.requestId}")
+            true
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to post incoming transfer notification", e)
+            false
+        }
+    }
+
+    private fun dismissPromptUi(requestId: String?) {
+        val toClear: PendingIncomingPrompt?
+        val dialogToDismiss: AlertDialog?
+        synchronized(promptLock) {
+            if (requestId != null && pendingPrompt?.requestId != requestId) {
+                return
+            }
+            toClear = pendingPrompt
+            pendingPrompt = null
+            dialogToDismiss = activeDialog
+            activeDialog = null
+        }
+
+        if (toClear != null) {
+            try {
+                NotificationManagerCompat.from(activity).cancel(toClear.notificationId)
+            } catch (_: Exception) {
+            }
+        }
+        if (dialogToDismiss != null) {
+            activity.runOnUiThread {
+                try {
+                    if (dialogToDismiss.isShowing) {
+                        dialogToDismiss.dismiss()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    internal fun resolveIncomingPrompt(requestId: String, accepted: Boolean) {
+        val matched: PendingIncomingPrompt?
+        val dialogToDismiss: AlertDialog?
+        synchronized(promptLock) {
+            if (pendingPrompt?.requestId != requestId) {
+                return
+            }
+            matched = pendingPrompt
+            pendingPrompt = null
+            dialogToDismiss = activeDialog
+            activeDialog = null
+        }
+
+        if (matched != null) {
+            try {
+                NotificationManagerCompat.from(activity).cancel(matched.notificationId)
+            } catch (_: Exception) {
+            }
+        }
+        if (dialogToDismiss != null) {
+            activity.runOnUiThread {
+                try {
+                    if (dialogToDismiss.isShowing) {
+                        dialogToDismiss.dismiss()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val evt = JSObject().apply {
+            put("requestId", requestId)
+            put("accepted", accepted)
+        }
+        trigger("incoming-transfer-decision", evt)
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        isForeground = true
+        val pending = synchronized(promptLock) {
+            if (activeDialog?.isShowing == true) null else pendingPrompt
+        }
+        if (pending != null) {
+            showNativeAlertDialog(pending)
+        }
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        super.onPause(activity)
+        isForeground = false
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val action = intent.action ?: return
+        val requestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
+        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
+        if (notificationId >= 0) {
+            try {
+                NotificationManagerCompat.from(activity).cancel(notificationId)
+            } catch (_: Exception) {
+            }
+        }
+        when (action) {
+            ACTION_ACCEPT_INCOMING -> {
+                if (requestId.isNotEmpty()) {
+                    Log.i(TAG, "Incoming transfer accepted from notification action: requestId=$requestId")
+                    resolveIncomingPrompt(requestId, true)
+                }
+            }
+            ACTION_OPEN_INCOMING -> {
+                val pending = synchronized(promptLock) { pendingPrompt }
+                if (pending != null && (requestId.isEmpty() || pending.requestId == requestId)) {
+                    showNativeAlertDialog(pending)
+                }
+            }
+        }
+    }
+
     override fun onDestroy(activity: AppCompatActivity) {
         super.onDestroy(activity)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        dismissPromptUi(null)
         stopHotspotInternal()
         scope.launch {
             stopInternal()

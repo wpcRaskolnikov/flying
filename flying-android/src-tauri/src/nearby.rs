@@ -24,6 +24,13 @@ use crate::hotspot::{should_host_hotspot, HotspotSession};
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
+#[cfg(target_os = "android")]
+use tauri_plugin_ble::{
+    DismissIncomingPromptRequest, IncomingTransferDecisionEvent, ShowIncomingPromptRequest,
+    EVENT_INCOMING_DECISION,
+};
+#[cfg(not(target_os = "android"))]
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 const SETTINGS_STORE_FILE: &str = "settings.json";
 const KEY_DEVICE_ID: &str = "nearby_device_id";
@@ -38,6 +45,7 @@ const HOTSPOT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
+#[cfg(target_os = "android")]
 pub const EVENT_INCOMING_REQUEST: &str = "incoming-transfer-request";
 pub const EVENT_SEND_STATUS: &str = "nearby-send-status";
 pub const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
@@ -128,6 +136,7 @@ pub struct NearbyServiceState {
     pub error: Option<String>,
 }
 
+#[cfg(target_os = "android")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IncomingTransferRequest {
@@ -331,6 +340,27 @@ pub fn setup(app: &AppHandle) {
             handle_inbound_signal(app_handle, state_ref, incoming.payload).await;
         });
     });
+
+    // 2b. On Android, listen for decisions from the native AlertDialog / Heads-up Notification
+    #[cfg(target_os = "android")]
+    {
+        let state_decision = state.clone();
+        app.listen(EVENT_INCOMING_DECISION, move |event| {
+            let Ok(decision) =
+                serde_json::from_str::<IncomingTransferDecisionEvent>(event.payload())
+            else {
+                return;
+            };
+            if let Some(tx) = state_decision
+                .pending_incoming
+                .lock()
+                .unwrap()
+                .remove(&decision.request_id)
+            {
+                let _ = tx.send(decision.accepted);
+            }
+        });
+    }
 
     // 3. Background peer TTL expiration sweep
     let app_sweep = app.clone();
@@ -663,16 +693,85 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 .unwrap()
                 .insert(request_id.clone(), tx);
 
-            let req_event = IncomingTransferRequest {
-                request_id: request_id.clone(),
-                sender_device_id,
-                sender_name: sender_name.clone(),
-                sender_os: sender_os.clone(),
-                file_name: file_name.clone(),
-                total_size,
-                is_folder,
-            };
-            let _ = app.emit(EVENT_INCOMING_REQUEST, req_event);
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = &sender_device_id;
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window
+                        .request_user_attention(Some(tauri::UserAttentionType::Informational));
+                }
+                let kind_label = if is_folder { "folder" } else { "file" };
+                let size_str = format_human_bytes(total_size);
+                let os_suffix = if sender_os.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({sender_os})")
+                };
+                let size_suffix = if size_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({size_str})")
+                };
+                let message = format!(
+                    "{sender_name}{os_suffix} wants to send {kind_label}:\n\n{file_name}{size_suffix}"
+                );
+                let state_dialog = state.clone();
+                let req_id_dialog = request_id.clone();
+                app.dialog()
+                    .message(message)
+                    .title("Incoming Nearby Transfer")
+                    .kind(MessageDialogKind::Info)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "Accept".to_string(),
+                        "Decline".to_string(),
+                    ))
+                    .show(move |accepted| {
+                        if let Some(tx) = state_dialog
+                            .pending_incoming
+                            .lock()
+                            .unwrap()
+                            .remove(&req_id_dialog)
+                        {
+                            let _ = tx.send(accepted);
+                        }
+                    });
+            }
+
+            #[cfg(target_os = "android")]
+            {
+                let shown = match app
+                    .ble()
+                    .show_incoming_prompt(ShowIncomingPromptRequest {
+                        request_id: request_id.clone(),
+                        sender_name: sender_name.clone(),
+                        sender_os: sender_os.clone(),
+                        file_name: file_name.clone(),
+                        total_size,
+                        is_folder,
+                        timeout_ms: INCOMING_CONFIRM_TIMEOUT.as_millis() as u64,
+                    })
+                    .await
+                {
+                    Ok(res) => res.shown,
+                    Err(e) => {
+                        warn!("Failed to display native Android incoming prompt: {e}");
+                        false
+                    }
+                };
+
+                if !shown {
+                    let req_event = IncomingTransferRequest {
+                        request_id: request_id.clone(),
+                        sender_device_id,
+                        sender_name: sender_name.clone(),
+                        sender_os: sender_os.clone(),
+                        file_name: file_name.clone(),
+                        total_size,
+                        is_folder,
+                    };
+                    let _ = app.emit(EVENT_INCOMING_REQUEST, req_event);
+                }
+            }
 
             let accepted = match tokio::time::timeout(INCOMING_CONFIRM_TIMEOUT, rx).await {
                 Ok(Ok(true)) => true,
@@ -682,6 +781,16 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                     false
                 }
             };
+
+            #[cfg(target_os = "android")]
+            {
+                let _ = app
+                    .ble()
+                    .dismiss_incoming_prompt(DismissIncomingPromptRequest {
+                        request_id: request_id.clone(),
+                    })
+                    .await;
+            }
 
             if !accepted {
                 reply_decision_error(&app, &request_id, "Declined by receiver").await;
@@ -2129,6 +2238,25 @@ fn save_bool_setting(app: &AppHandle, key: &str, value: bool) {
         store.set(key, serde_json::json!(value));
         let _ = store.save();
         store.close_resource();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn format_human_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
     }
 }
 
