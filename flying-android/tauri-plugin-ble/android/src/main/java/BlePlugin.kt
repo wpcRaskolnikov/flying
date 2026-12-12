@@ -22,7 +22,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -49,6 +48,7 @@ class SendSignalArgs {
     var payload: String = ""
     var timeoutMs: Long? = null
     var keepAlive: Boolean? = null
+    var waitForResponse: Boolean? = null
 }
 
 @InvokeArg
@@ -80,13 +80,9 @@ private data class PeerRecord(
 
 private class ActiveCentralSession(
     val peripheral: Peripheral,
-    val notifyChannel: Channel<ByteArray>,
-    val notifyJob: Job,
-    val mtu: Int
+    val chunkSize: Int
 ) {
     suspend fun close() {
-        notifyJob.cancel()
-        notifyChannel.close()
         try {
             if (peripheral.isConnected) {
                 peripheral.disconnect()
@@ -113,7 +109,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     companion object {
         private const val TAG = "BlePlugin"
         private const val DEFAULT_SIGNAL_TIMEOUT_MS = 65_000L
-        private const val NOTIFY_CHUNK_DELAY_MS = 20L
+        private const val RESPONSE_POLL_INTERVAL_MS = 200L
         private val REQUIRED_BLE_PERMISSIONS = arrayOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,
@@ -128,12 +124,15 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private var adapter: Adapter? = null
     private var localPeripheral: LocalPeripheral? = null
     private var signalChar: LocalCharacteristic? = null
+    private var responseChar: LocalCharacteristic? = null
     private var scanJobs: MutableList<Job> = mutableListOf()
     private var localDeviceId: String = ""
 
     private val discoveredPeers = ConcurrentHashMap<String, PeerRecord>()
     private val activeSessions = mutableMapOf<String, ActiveCentralSession>()
     private val inboundAssembler = FrameAssembler()
+    @Volatile
+    private var responsePayload: ByteArray = ByteArray(0)
 
     private fun hasAllBlePermissions(): Boolean {
         return REQUIRED_BLE_PERMISSIONS.all { perm ->
@@ -202,7 +201,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
                     localDeviceId = args.deviceId.lowercase()
                     val serviceUuid = BluetoothUUID(BleProtocol.FLYING_SERVICE_UUID)
-                    val charUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
+                    val writeCharUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
+                    val readCharUuid = BluetoothUUID(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
 
                     val lp = btAdapter.createLocalPeripheral(activity.applicationContext)
                     lp.addAdvertisedService(serviceUuid)
@@ -212,17 +212,27 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     )
 
                     val service = lp.addService(serviceUuid)
-                    val characteristic = service.addCharacteristic(
-                        charUuid,
-                        LocalCharacteristicCapability.WriteRequest,
-                        LocalCharacteristicCapability.Notify
+                    val writeChar = service.addCharacteristic(
+                        writeCharUuid,
+                        LocalCharacteristicCapability.WriteRequest
+                    )
+                    val readChar = service.addCharacteristic(
+                        readCharUuid,
+                        LocalCharacteristicCapability.Read
                     )
 
                     inboundAssembler.reset()
-                    characteristic.setWriteHandler { bytes ->
+                    responsePayload = ByteArray(0)
+
+                    readChar.setReadHandler { responsePayload }
+
+                    writeChar.setWriteHandler { bytes ->
                         try {
                             val completed = inboundAssembler.push(bytes)
                             if (completed != null) {
+                                // Clear any stale response from an earlier transfer before emitting
+                                responsePayload = ByteArray(0)
+                                Log.i(TAG, "Completed inbound BLE frame: ${completed.length} chars")
                                 val evt = JSObject().apply {
                                     put("payload", completed)
                                 }
@@ -233,14 +243,15 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                         }
                     }
 
+                    val clientConnectJob = scope.launch {
+                        lp.onClientConnected.collect {
+                            responsePayload = ByteArray(0)
+                        }
+                    }
                     val clientDisconnectJob = scope.launch {
                         lp.onClientDisconnected.collect {
                             inboundAssembler.reset()
-                        }
-                    }
-                    val unsubJob = scope.launch {
-                        characteristic.onUnsubscribed.collect {
-                            inboundAssembler.reset()
+                            responsePayload = ByteArray(0)
                         }
                     }
 
@@ -257,8 +268,9 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
                     adapter = btAdapter
                     localPeripheral = lp
-                    signalChar = characteristic
-                    scanJobs = mutableListOf(clientDisconnectJob, unsubJob, foundJob, updatedJob)
+                    signalChar = writeChar
+                    responseChar = readChar
+                    scanJobs = mutableListOf(clientConnectJob, clientDisconnectJob, foundJob, updatedJob)
                 }
 
                 invoke.resolve(JSObject())
@@ -298,20 +310,21 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ReplySignalArgs::class.java)
         scope.launch {
             try {
-                val characteristic = signalChar
-                    ?: throw IllegalStateException("BLE service is not running")
+                if (responseChar == null) {
+                    throw IllegalStateException("BLE service is not running")
+                }
 
                 val framed = BleProtocol.encodeFrame(args.payload)
-                val chunks = BleProtocol.chunkBytes(framed, BleProtocol.DEFAULT_NOTIFY_CHUNK_SIZE)
-                for ((idx, chunk) in chunks.withIndex()) {
-                    characteristic.value = chunk
-                    if (idx + 1 < chunks.size) {
-                        delay(NOTIFY_CHUNK_DELAY_MS)
-                    }
+                if (framed.size > BleProtocol.MAX_GATT_READ_RESPONSE_LEN) {
+                    throw IllegalArgumentException(
+                        "Response frame too large for GATT Read: ${framed.size}B (max ${BleProtocol.MAX_GATT_READ_RESPONSE_LEN}B)"
+                    )
                 }
+                Log.i(TAG, "replySignal ready on Read characteristic (${framed.size}B)")
+                responsePayload = framed
                 invoke.resolve(JSObject())
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to send BLE reply notification", e)
+                Log.e(TAG, "Failed to stage BLE reply", e)
                 invoke.reject("Failed to reply over BLE: ${e.message}")
             }
         }
@@ -339,6 +352,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             val key = normalizeAddress(args.bleAddress)
             val timeoutMs = args.timeoutMs ?: DEFAULT_SIGNAL_TIMEOUT_MS
             val keepAlive = args.keepAlive ?: false
+            val waitForResponse = args.waitForResponse ?: true
 
             var session: ActiveCentralSession? = null
             try {
@@ -354,23 +368,37 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
                 val active = session!!
                 val serviceUuid = BluetoothUUID(BleProtocol.FLYING_SERVICE_UUID)
-                val charUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
-                val chunkSize = (active.mtu - 3).coerceIn(20, BleProtocol.DEFAULT_NOTIFY_CHUNK_SIZE)
+                val writeCharUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
+                val readCharUuid = BluetoothUUID(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
                 val framed = BleProtocol.encodeFrame(args.payload)
-                val chunks = BleProtocol.chunkBytes(framed, chunkSize)
+                val chunks = BleProtocol.chunkBytes(framed, active.chunkSize)
 
+                val tWrite = System.currentTimeMillis()
                 for (chunk in chunks) {
-                    active.peripheral.writeRequest(serviceUuid, charUuid, chunk)
+                    active.peripheral.writeRequest(serviceUuid, writeCharUuid, chunk)
                 }
+                Log.i(
+                    TAG,
+                    "Wrote ${framed.size}B in ${chunks.size} chunk(s) (${active.chunkSize}B/chunk) in ${System.currentTimeMillis() - tWrite}ms"
+                )
 
-                val responsePayload = withTimeout(timeoutMs) {
-                    val assembler = FrameAssembler()
-                    var completed: String? = null
-                    while (completed == null) {
-                        val incoming = active.notifyChannel.receive()
-                        completed = assembler.push(incoming)
+                val responseStr = if (!waitForResponse) {
+                    ""
+                } else {
+                    withTimeout(timeoutMs) {
+                        var completed: String? = null
+                        while (completed == null) {
+                            if (!active.peripheral.isConnected) {
+                                throw IllegalStateException("BLE peripheral disconnected while waiting for response")
+                            }
+                            val raw = active.peripheral.read(serviceUuid, readCharUuid)
+                            completed = BleProtocol.decodeCompleteFrame(raw)
+                            if (completed == null) {
+                                delay(RESPONSE_POLL_INTERVAL_MS)
+                            }
+                        }
+                        completed
                     }
-                    completed
                 }
 
                 if (keepAlive) {
@@ -380,7 +408,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 }
 
                 val ret = JSObject().apply {
-                    put("payload", responsePayload)
+                    put("payload", responseStr)
                 }
                 invoke.resolve(ret)
             } catch (e: Exception) {
@@ -400,29 +428,41 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private suspend fun openCentralSession(peripheral: Peripheral): ActiveCentralSession {
-        peripheral.connect()
+        val t0 = System.currentTimeMillis()
+        val pausedScan = try {
+            val bt = adapter
+            if (bt != null && bt.scanIsActive) {
+                bt.scanStop()
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+
+        try {
+            peripheral.connect()
+        } finally {
+            if (pausedScan) {
+                try {
+                    adapter?.scanStart()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         val mtu = try {
             peripheral.mtu
         } catch (_: Exception) {
             23
         }
-        val serviceUuid = BluetoothUUID(BleProtocol.FLYING_SERVICE_UUID)
-        val charUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
-        val channel = Channel<ByteArray>(Channel.UNLIMITED)
-        val notifyJob = scope.launch {
-            try {
-                peripheral.notify(serviceUuid, charUuid).collect { data ->
-                    channel.trySend(data)
-                }
-            } catch (e: Exception) {
-                Log.d(TAG, "BLE notify stream ended: ${e.message}")
-            } finally {
-                channel.close()
-            }
-        }
-        // Small grace period to ensure CCCD subscription completes before the first writeRequest
-        delay(80)
-        return ActiveCentralSession(peripheral, channel, notifyJob, mtu)
+        val chunkSize = (mtu - 3).coerceIn(20, BleProtocol.DEFAULT_NOTIFY_CHUNK_SIZE)
+        Log.i(
+            TAG,
+            "Connected to remote peripheral in ${System.currentTimeMillis() - t0}ms (mtu=$mtu, chunkSize=$chunkSize)"
+        )
+        return ActiveCentralSession(peripheral, chunkSize)
     }
 
     private suspend fun stopInternal() {
@@ -462,10 +502,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             }
 
             signalChar = null
+            responseChar = null
             localPeripheral = null
             adapter = null
             discoveredPeers.clear()
             inboundAssembler.reset()
+            responsePayload = ByteArray(0)
         }
     }
 

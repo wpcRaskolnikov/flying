@@ -31,9 +31,9 @@ const KEY_NEARBY_ENABLED: &str = "nearby_enabled";
 const PEER_TTL: Duration = Duration::from_secs(15);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-const LAN_CONNECT_TIMEOUT_MS: u64 = 500;
-const LAN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_ADVERTISED_LAN_ADDRS: usize = 6;
+const LAN_CONNECT_TIMEOUT_MS: u64 = 2_500;
+const LAN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ADVERTISED_LAN_ADDRS: usize = 4;
 
 pub const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
 pub const EVENT_INCOMING_REQUEST: &str = "incoming-transfer-request";
@@ -62,8 +62,10 @@ enum SignalMessage {
         request_id: String,
         accepted: bool,
         receiver_os: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         x25519_pubkey: Option<String>,
         lan_addrs: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
     LanUnreachable {
@@ -701,6 +703,10 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 Vec::new()
             };
 
+            eprintln!(
+                "[nearby] receiver accepted request={request_id}, listening on port {port}, advertising lan_addrs={lan_addrs:?}"
+            );
+
             let decision = SignalMessage::TransferDecision {
                 request_id: request_id.clone(),
                 accepted: true,
@@ -970,6 +976,11 @@ async fn run_outbound_transfer(
     };
 
     // Keep BLE GATT alive across LAN connect so Phase 4 can trigger SoftAP without reconnecting.
+    let t_offer = Instant::now();
+    eprintln!(
+        "[nearby] sending TransferOffer request={request_id} to {} ({}), has_lan_ip={has_lan_ip}",
+        peer.name, ble_address
+    );
     let signal_res = app
         .ble()
         .send_signal(SendSignalRequest {
@@ -977,12 +988,21 @@ async fn run_outbound_transfer(
             payload: offer_json,
             timeout_ms: Some(65_000),
             keep_alive: Some(true),
+            wait_for_response: Some(true),
         })
         .await;
 
     let response = match signal_res {
-        Ok(r) => r,
+        Ok(r) => {
+            eprintln!(
+                "[nearby] received BLE response for request={request_id} in {}ms ({}B)",
+                t_offer.elapsed().as_millis(),
+                r.payload.len()
+            );
+            r
+        }
         Err(e) => {
+            eprintln!("[nearby] BLE signaling failed for request={request_id}: {e}");
             emit_send_status(
                 &app,
                 &device_id,
@@ -1093,6 +1113,10 @@ async fn run_outbound_transfer(
         Vec::new()
     };
 
+    eprintln!(
+        "[nearby] attempting LAN TCP connect for request={request_id}: candidates={prioritized:?} (local_v4s={local_v4s:?})"
+    );
+
     emit_send_status(
         &app,
         &device_id,
@@ -1103,9 +1127,14 @@ async fn run_outbound_transfer(
         None,
     );
 
+    let t_lan = Instant::now();
     let stream = connect_lan_fast(prioritized, LAN_CONNECT_TIMEOUT_MS).await;
 
     let Some(stream) = stream else {
+        eprintln!(
+            "[nearby] LAN TCP connect failed for request={request_id} after {}ms",
+            t_lan.elapsed().as_millis()
+        );
         // Notify receiver immediately over the still-open BLE connection so it stops waiting on TCP.
         if let Ok(payload) = serde_json::to_string(&SignalMessage::LanUnreachable {
             request_id: request_id.clone(),
@@ -1115,8 +1144,9 @@ async fn run_outbound_transfer(
                 .send_signal(SendSignalRequest {
                     ble_address: ble_address.clone(),
                     payload,
-                    timeout_ms: Some(1_500),
+                    timeout_ms: Some(2_000),
                     keep_alive: Some(false),
+                    wait_for_response: Some(false),
                 })
                 .await;
         }
@@ -1137,6 +1167,11 @@ async fn run_outbound_transfer(
     };
 
     // LAN TCP connected — release BLE and run unmodified flying core library!
+    eprintln!(
+        "[nearby] LAN TCP connected to {:?} in {}ms",
+        stream.peer_addr().ok(),
+        t_lan.elapsed().as_millis()
+    );
     disconnect_ble_best_effort(&app, &ble_address).await;
     let _ = stream.set_nodelay(true);
 
@@ -1431,7 +1466,7 @@ fn derive_session_secrets(
 
 fn is_virtual_interface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const VIRTUAL_PREFIXES: &[&str] = &[
+    const NON_LAN_PREFIXES: &[&str] = &[
         "lo",
         "docker",
         "br-",
@@ -1448,8 +1483,17 @@ fn is_virtual_interface_name(name: &str) -> bool {
         "wsl",
         "hyper-v",
         "vethernet",
+        // Android cellular / virtual interfaces (keep hotspot interfaces like swlan0 / ap0 / wlan1 at top priority)
+        "rmnet",
+        "r_rmnet",
+        "v4-rmnet",
+        "ccmni",
+        "pdp",
+        "clat",
+        "dummy",
+        "p2p",
     ];
-    VIRTUAL_PREFIXES.iter().any(|p| lower.starts_with(p))
+    NON_LAN_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {
@@ -1548,7 +1592,10 @@ async fn connect_lan_fast(candidates: Vec<SocketAddr>, timeout_ms: u64) -> Optio
 
     let mut set = JoinSet::new();
     for addr in candidates {
-        set.spawn(async move { TcpStream::connect(addr).await });
+        set.spawn(async move {
+            let res = TcpStream::connect(addr).await;
+            (addr, res)
+        });
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
@@ -1558,9 +1605,13 @@ async fn connect_lan_fast(candidates: Vec<SocketAddr>, timeout_ms: u64) -> Optio
             return None;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok(Ok(stream)))) => {
+            Ok(Some(Ok((_addr, Ok(stream))))) => {
                 // First connected stream wins; dropping `set` aborts the rest.
                 return Some(stream);
+            }
+            Ok(Some(Ok((addr, Err(e))))) => {
+                eprintln!("[nearby] TCP connect to {addr} failed: {e}");
+                continue;
             }
             Ok(Some(_)) => continue,
             Ok(None) | Err(_) => return None,

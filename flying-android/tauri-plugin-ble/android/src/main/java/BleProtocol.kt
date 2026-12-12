@@ -6,9 +6,11 @@ import java.nio.charset.StandardCharsets
 internal object BleProtocol {
     const val FLYING_SERVICE_UUID = "f1000001-466c-7969-6e67-41697244726f"
     const val FLYING_SIGNAL_CHAR_UUID = "f1000002-466c-7969-6e67-41697244726f"
+    const val FLYING_RESPONSE_CHAR_UUID = "f1000003-466c-7969-6e67-41697244726f"
     const val FLYING_COMPANY_ID = 0xFFFF
     const val PROTOCOL_VERSION: Byte = 1
     const val MAX_FRAME_LEN = 16 * 1024
+    const val MAX_GATT_READ_RESPONSE_LEN = 512
     const val DEFAULT_NOTIFY_CHUNK_SIZE = 180
 
     fun deviceKindToByte(kind: String?): Byte = when (kind?.lowercase()) {
@@ -101,6 +103,23 @@ internal object BleProtocol {
         out[1] = ((bytes.size ushr 8) and 0xFF).toByte()
         System.arraycopy(bytes, 0, out, 2, bytes.size)
         return out
+    }
+
+    fun decodeCompleteFrame(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) return null
+        if (bytes.size < 2) {
+            throw IllegalArgumentException("Truncated BLE frame header")
+        }
+        val expected = (bytes[0].toInt() and 0xFF) or ((bytes[1].toInt() and 0xFF) shl 8)
+        if (expected == 0 || expected > MAX_FRAME_LEN) {
+            throw IllegalArgumentException("Invalid BLE frame length: $expected")
+        }
+        if (bytes.size < 2 + expected) {
+            throw IllegalArgumentException(
+                "Incomplete BLE frame: got ${bytes.size - 2} bytes, expected $expected"
+            )
+        }
+        return String(bytes.copyOfRange(2, 2 + expected), StandardCharsets.UTF_8)
     }
 
     fun chunkBytes(data: ByteArray, maxChunk: Int): List<ByteArray> {

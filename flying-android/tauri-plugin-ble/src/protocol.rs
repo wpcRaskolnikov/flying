@@ -3,8 +3,13 @@ use crate::{DeviceKind, Error, Result};
 /// Fixed 128-bit GATT Service UUID advertised by all Flying Nearby devices.
 pub const FLYING_SERVICE_UUID: &str = "f1000001-466c-7969-6e67-41697244726f";
 
-/// Single bidirectional GATT Characteristic (WriteRequest + Notify, no bonding required).
+/// Inbound GATT Characteristic (WriteRequest, no bonding required) for Central -> Peripheral frames.
 pub const FLYING_SIGNAL_CHAR_UUID: &str = "f1000002-466c-7969-6e67-41697244726f";
+
+/// Outbound GATT Characteristic (Read, no bonding required) for Peripheral -> Central responses.
+/// Using GATT Read (which natively supports Long Read up to 512B across Linux/Android/Windows/macOS)
+/// avoids cross-platform Notify/CCCD races and silent MTU truncation.
+pub const FLYING_RESPONSE_CHAR_UUID: &str = "f1000003-466c-7969-6e67-41697244726f";
 
 /// Private / internal-use Company ID used for compact ManufacturerData (Linux & Android).
 pub const FLYING_COMPANY_ID: u16 = 0xFFFF;
@@ -111,6 +116,31 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>> {
 pub fn chunk_bytes(data: &[u8], max_chunk: usize) -> Vec<Vec<u8>> {
     let size = max_chunk.max(20);
     data.chunks(size).map(|c| c.to_vec()).collect()
+}
+
+/// Decodes a single complete framed payload `[total_len: u16 LE][utf8_payload...]`.
+/// Returns `Ok(None)` when `bytes` is empty (no response populated yet).
+pub fn decode_complete_frame(bytes: &[u8]) -> Result<Option<String>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() < 2 {
+        return Err(Error::Protocol("Truncated frame header".to_string()));
+    }
+    let expected = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if expected == 0 || expected > MAX_FRAME_LEN {
+        return Err(Error::Protocol(format!("Invalid frame length: {expected}")));
+    }
+    if bytes.len() < 2 + expected {
+        return Err(Error::Protocol(format!(
+            "Incomplete frame: got {} bytes, expected {}",
+            bytes.len().saturating_sub(2),
+            expected
+        )));
+    }
+    let text = String::from_utf8(bytes[2..2 + expected].to_vec())
+        .map_err(|e| Error::Protocol(format!("Invalid UTF-8 frame: {e}")))?;
+    Ok(Some(text))
 }
 
 /// Incrementally reassembles `[total_len: u16 LE][utf8_payload...]` chunks.

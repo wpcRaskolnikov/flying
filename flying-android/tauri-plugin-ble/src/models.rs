@@ -63,11 +63,13 @@ pub struct PermissionStatus {
 pub struct SendSignalRequest {
     pub ble_address: String,
     pub payload: String,
-    /// Timeout waiting for a framed notification response, in milliseconds (default: 65000).
+    /// Timeout waiting for a framed response on the Read characteristic, in milliseconds (default: 65000).
     pub timeout_ms: Option<u64>,
     /// When true, keep the GATT session open after receiving the response so follow-up
     /// signaling (e.g., SoftAP fallback) can reuse it without reconnecting BLE.
     pub keep_alive: Option<bool>,
+    /// When false, write the signal without polling for a response (default: true).
+    pub wait_for_response: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

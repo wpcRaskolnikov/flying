@@ -6,8 +6,8 @@ use tauri::{
 pub use models::*;
 pub use protocol::{
     decode_manufacturer_data, encode_frame, encode_manufacturer_data,
-    fallback_device_id_from_address, FrameAssembler, FLYING_COMPANY_ID, FLYING_SERVICE_UUID,
-    FLYING_SIGNAL_CHAR_UUID, PROTOCOL_VERSION,
+    fallback_device_id_from_address, FrameAssembler, FLYING_COMPANY_ID, FLYING_RESPONSE_CHAR_UUID,
+    FLYING_SERVICE_UUID, FLYING_SIGNAL_CHAR_UUID, PROTOCOL_VERSION,
 };
 
 #[cfg(desktop)]
