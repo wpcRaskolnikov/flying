@@ -30,8 +30,8 @@ const KEY_DEVICE_ID: &str = "nearby_device_id";
 const KEY_DEVICE_NAME: &str = "nearby_device_name";
 const KEY_NEARBY_ENABLED: &str = "nearby_enabled";
 
-const PEER_TTL: Duration = Duration::from_secs(15);
-const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
+const PEER_TTL: Duration = Duration::from_secs(45);
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const HOTSPOT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -226,6 +226,76 @@ impl NearbyState {
     }
 }
 
+fn is_placeholder_name(name: &str) -> bool {
+    name.trim().is_empty() || name.starts_with("Flying-")
+}
+
+/// Inserts or merges a discovered BLE peer while deduplicating:
+/// 1. Same BLE address seen once without ManufacturerData (`Flying-xxxx`) and once with ManufacturerData;
+/// 2. Windows/macOS RPA address rotations (same real hostname with `DeviceKind::Unknown`);
+/// 3. Preserving a previously resolved real device name over a transient `Flying-xxxx` placeholder.
+fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: BlePeer) {
+    let incoming_addr = incoming.ble_address.trim().to_ascii_lowercase();
+    let mut target_key = incoming.device_id.to_ascii_lowercase();
+
+    // 1. Check if the same BLE address already exists under another device_id
+    let same_addr_key = map
+        .iter()
+        .find(|(k, v)| {
+            **k != target_key && v.peer.ble_address.trim().eq_ignore_ascii_case(&incoming_addr)
+        })
+        .map(|(k, _)| k.clone());
+
+    if let Some(old_key) = same_addr_key {
+        if let Some(old) = map.remove(&old_key) {
+            // If the existing entry already has a real ManufacturerData ID (Desktop/Mobile)
+            // and this packet temporarily lacked ManufacturerData (Unknown), keep the real ID & kind.
+            if old.peer.device_kind != DeviceKind::Unknown
+                && incoming.device_kind == DeviceKind::Unknown
+            {
+                incoming.device_id = old.peer.device_id;
+                incoming.device_kind = old.peer.device_kind;
+                target_key = old_key;
+            }
+            if is_placeholder_name(&incoming.name) && !is_placeholder_name(&old.peer.name) {
+                incoming.name = old.peer.name;
+            }
+        }
+    }
+
+    // 2. For peers without ManufacturerData (e.g. Windows/macOS), merge rotated RPA addresses
+    // sharing the same real advertised hostname so one machine never shows up twice.
+    if incoming.device_kind == DeviceKind::Unknown && !is_placeholder_name(&incoming.name) {
+        let stale_rpa_keys: Vec<String> = map
+            .iter()
+            .filter(|(k, v)| {
+                **k != target_key
+                    && v.peer.device_kind == DeviceKind::Unknown
+                    && v.peer.name.eq_ignore_ascii_case(&incoming.name)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for stale in stale_rpa_keys {
+            map.remove(&stale);
+        }
+    }
+
+    // 3. Preserve previously known real name for the same device_id
+    if let Some(existing) = map.get(&target_key) {
+        if is_placeholder_name(&incoming.name) && !is_placeholder_name(&existing.peer.name) {
+            incoming.name = existing.peer.name.clone();
+        }
+    }
+
+    map.insert(
+        target_key,
+        TrackedPeer {
+            peer: incoming,
+            last_seen: Instant::now(),
+        },
+    );
+}
+
 // ---------------------------------------------------------------------------
 // App startup wiring (called once from `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
@@ -239,16 +309,9 @@ pub fn setup(app: &AppHandle) {
     let state_peer = state.clone();
     app.listen(EVENT_PEER_DISCOVERED, move |event| {
         if let Ok(peer) = serde_json::from_str::<BlePeer>(event.payload()) {
-            let key = peer.device_id.to_ascii_lowercase();
             {
                 let mut map = state_peer.peers.lock().unwrap();
-                map.insert(
-                    key,
-                    TrackedPeer {
-                        peer,
-                        last_seen: Instant::now(),
-                    },
-                );
+                upsert_tracked_peer(&mut map, peer);
             }
             let list = state_peer.snapshot_peers();
             let _ = app_peer.emit(EVENT_PEERS_UPDATED, list);
@@ -2120,5 +2183,62 @@ mod tests {
             SignalMessage::TransferOffer { file_name, .. } => assert_eq!(file_name, "photo.jpg"),
             _ => panic!("Wrong variant"),
         }
+    }
+
+    #[test]
+    fn peer_dedup_merges_placeholder_and_rpa_rotation() {
+        let mut map = HashMap::new();
+
+        // Packet 1: same BLE address without ManufacturerData -> fallback ID + placeholder name
+        upsert_tracked_peer(
+            &mut map,
+            BlePeer {
+                device_id: "aaaa1111".into(),
+                name: "Flying-aaaa".into(),
+                device_kind: DeviceKind::Unknown,
+                ble_address: "AA:BB:CC:DD:EE:01".into(),
+                rssi: -60,
+            },
+        );
+        // Packet 2: same BLE address with ManufacturerData + real name
+        upsert_tracked_peer(
+            &mut map,
+            BlePeer {
+                device_id: "deadbeef".into(),
+                name: "DESKTOP-TEST".into(),
+                device_kind: DeviceKind::Desktop,
+                ble_address: "AA:BB:CC:DD:EE:01".into(),
+                rssi: -55,
+            },
+        );
+        assert_eq!(map.len(), 1);
+        let p = &map["deadbeef"].peer;
+        assert_eq!(p.name, "DESKTOP-TEST");
+        assert_eq!(p.device_kind, DeviceKind::Desktop);
+
+        // Windows RPA rotation: Unknown kind with same real hostname at a new BLE address
+        let mut win_map = HashMap::new();
+        upsert_tracked_peer(
+            &mut win_map,
+            BlePeer {
+                device_id: "11111111".into(),
+                name: "DESKTOP-WIN".into(),
+                device_kind: DeviceKind::Unknown,
+                ble_address: "10:20:30:40:50:01".into(),
+                rssi: -65,
+            },
+        );
+        upsert_tracked_peer(
+            &mut win_map,
+            BlePeer {
+                device_id: "22222222".into(),
+                name: "DESKTOP-WIN".into(),
+                device_kind: DeviceKind::Unknown,
+                ble_address: "10:20:30:40:50:02".into(),
+                rssi: -58,
+            },
+        );
+        assert_eq!(win_map.len(), 1);
+        assert_eq!(win_map["22222222"].peer.ble_address, "10:20:30:40:50:02");
     }
 }

@@ -47,7 +47,7 @@ fn os_host_priority(os: &str) -> u8 {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn generate_hotspot_credentials() -> (String, String) {
     use ring::rand::{SecureRandom, SystemRandom};
     let rng = SystemRandom::new();

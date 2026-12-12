@@ -15,11 +15,12 @@ use tracing::{debug, warn};
 
 use crate::error::{Error, Result};
 use crate::models::*;
+#[cfg(target_os = "linux")]
+use crate::protocol::encode_manufacturer_data;
 use crate::protocol::{
     chunk_bytes, decode_complete_frame, decode_manufacturer_data, encode_frame,
-    encode_manufacturer_data, fallback_device_id_from_address, FrameAssembler,
-    DEFAULT_NOTIFY_CHUNK_SIZE, FLYING_COMPANY_ID, FLYING_RESPONSE_CHAR_UUID, FLYING_SERVICE_UUID,
-    FLYING_SIGNAL_CHAR_UUID,
+    fallback_device_id_from_address, FrameAssembler, DEFAULT_NOTIFY_CHUNK_SIZE, FLYING_COMPANY_ID,
+    FLYING_RESPONSE_CHAR_UUID, FLYING_SERVICE_UUID, FLYING_SIGNAL_CHAR_UUID,
 };
 
 const DEFAULT_SIGNAL_TIMEOUT_MS: u64 = 65_000;
@@ -106,6 +107,7 @@ impl<R: Runtime> Ble<R> {
         self.stop().await?;
 
         let local_device_id = config.device_id.to_ascii_lowercase();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let config_clone = config.clone();
         let response_slot = self.inner.response_payload.clone();
         response_slot.lock().unwrap().clear();
@@ -615,15 +617,17 @@ fn parse_discovered_peripheral(peripheral: &Peripheral, local_device_id: &str) -
         .iter()
         .any(|s| s.uuid().eq_ignore_ascii_case(FLYING_SERVICE_UUID));
 
+    // Strictly require our fixed 128-bit Flying Service UUID to prevent false matches
+    // from unrelated devices using private Company ID 0xFFFF.
+    if !has_service {
+        return None;
+    }
+
     let mfr_decoded = peripheral
         .manufacturer_data()
         .ok()
         .and_then(|map| map.get(&FLYING_COMPANY_ID).cloned())
         .and_then(|bytes| decode_manufacturer_data(&bytes));
-
-    if !has_service && mfr_decoded.is_none() {
-        return None;
-    }
 
     let ble_address = peripheral.address().ok()?;
     if ble_address.is_empty() {
