@@ -213,4 +213,12 @@ impl<R: Runtime> Ble<R> {
             .await?;
         Ok(())
     }
+
+    pub async fn open_overlay_settings(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .0
+            .run_mobile_plugin_async("openOverlaySettings", EmptyArgs {})
+            .await?;
+        Ok(())
+    }
 }

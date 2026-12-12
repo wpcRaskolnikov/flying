@@ -59,6 +59,8 @@ pub struct PermissionStatus {
     pub bluetooth_enabled: bool,
     #[serde(default)]
     pub notifications_granted: bool,
+    #[serde(default)]
+    pub overlay_granted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -67,6 +67,7 @@ pub fn run() {
             nearby::nearby_send_to_peer,
             nearby::nearby_request_notifications,
             nearby::nearby_open_notification_settings,
+            nearby::nearby_open_overlay_settings,
             nearby::respond_incoming_transfer,
         ])
         .run(tauri::generate_context!())

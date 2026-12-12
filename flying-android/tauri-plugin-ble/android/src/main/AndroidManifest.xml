@@ -22,6 +22,8 @@
         android:maxSdkVersion="32" />
     <!-- Android 13+ (API 33+) runtime notification permission for background incoming transfer prompts -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- System overlay permission for displaying incoming transfer confirmation cards over home screen / other apps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <uses-feature
         android:name="android.hardware.bluetooth_le"

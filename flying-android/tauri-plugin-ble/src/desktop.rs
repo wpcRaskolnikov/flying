@@ -96,6 +96,7 @@ impl<R: Runtime> Ble<R> {
             granted: true,
             bluetooth_enabled: enabled,
             notifications_granted: true,
+            overlay_granted: true,
         })
     }
 

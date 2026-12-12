@@ -21,6 +21,7 @@ import {
   DevicesOther as DeviceIcon,
   FolderOpen as FolderIcon,
   InsertDriveFile as FileIcon,
+  Layers as OverlayIcon,
   NotificationsNone as NotificationsIcon,
   Refresh as RefreshIcon,
   Smartphone as MobileIcon,
@@ -164,6 +165,14 @@ function NearbyPage() {
       await invoke("nearby_open_notification_settings");
     } catch (error) {
       showSnackbar(`Failed to open notification settings: ${error}`, "error");
+    }
+  }, [showSnackbar]);
+
+  const handleOpenOverlaySettings = useCallback(async () => {
+    try {
+      await invoke("nearby_open_overlay_settings");
+    } catch (error) {
+      showSnackbar(`Failed to open overlay settings: ${error}`, "error");
     }
   }, [showSnackbar]);
 
@@ -368,14 +377,24 @@ function NearbyPage() {
             variant={isRunning ? "filled" : "outlined"}
           />
           {isAndroid && (
-            <IconButton
-              size="small"
-              onClick={handleOpenNotificationSettings}
-              title="Background notification & banner settings"
-              aria-label="Background notification settings"
-            >
-              <NotificationsIcon fontSize="small" />
-            </IconButton>
+            <>
+              <IconButton
+                size="small"
+                onClick={handleOpenOverlaySettings}
+                title="Display over other apps (background popup) settings"
+                aria-label="Overlay popup settings"
+              >
+                <OverlayIcon fontSize="small" />
+              </IconButton>
+              <IconButton
+                size="small"
+                onClick={handleOpenNotificationSettings}
+                title="Background notification & banner settings"
+                aria-label="Background notification settings"
+              >
+                <NotificationsIcon fontSize="small" />
+              </IconButton>
+            </>
           )}
           <IconButton
             size="small"
@@ -421,6 +440,28 @@ function NearbyPage() {
       {isAndroid &&
         serviceState &&
         serviceState.running &&
+        !serviceState.overlayGranted && (
+          <Alert
+            severity="info"
+            action={
+              <Button
+                color="inherit"
+                size="small"
+                onClick={handleOpenOverlaySettings}
+              >
+                Enable
+              </Button>
+            }
+          >
+            Allow &quot;Display over other apps&quot; to show incoming transfer
+            popups on your home screen.
+          </Alert>
+        )}
+
+      {isAndroid &&
+        serviceState &&
+        serviceState.running &&
+        serviceState.overlayGranted &&
         !serviceState.notificationsGranted && (
           <Alert
             severity="info"
@@ -434,8 +475,7 @@ function NearbyPage() {
               </Button>
             }
           >
-            Enable notifications (and floating banners) to receive transfer
-            prompts in the background.
+            Enable notifications as a fallback for background transfer prompts.
           </Alert>
         )}
 

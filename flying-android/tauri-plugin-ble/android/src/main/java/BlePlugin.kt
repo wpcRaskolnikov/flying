@@ -22,11 +22,16 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
@@ -34,7 +39,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
@@ -454,12 +468,14 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
-    // Native incoming transfer confirmation state (foreground AlertDialog + background Heads-up Notification)
+    // Native incoming transfer confirmation state (foreground AlertDialog + background System Overlay / Heads-up Notification)
     @Volatile
     private var isForeground: Boolean = true
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val promptLock = Any()
     private var pendingPrompt: PendingIncomingPrompt? = null
     private var activeDialog: AlertDialog? = null
+    private var activeOverlayView: View? = null
 
     private val nativeScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult?) {
@@ -503,6 +519,14 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasOverlayPermission(): Boolean {
+        return try {
+            Settings.canDrawOverlays(activity.applicationContext)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun isBluetoothAdapterEnabled(): Boolean {
         return try {
             val manager = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -518,10 +542,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         val btEnabled = isBluetoothAdapterEnabled()
         val notificationsGranted = hasNotificationPermission() &&
             NotificationManagerCompat.from(activity).areNotificationsEnabled()
+        val overlayGranted = hasOverlayPermission()
         return JSObject().apply {
             put("granted", granted)
             put("bluetoothEnabled", btEnabled)
             put("notificationsGranted", notificationsGranted)
+            put("overlayGranted", overlayGranted)
         }
     }
 
@@ -619,6 +645,25 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve(JSObject())
             } catch (e: Exception) {
                 invoke.reject("Failed to open notification settings: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun openOverlaySettings(invoke: Invoke) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${activity.packageName}")
+            )
+            activity.startActivity(intent)
+            invoke.resolve(JSObject())
+        } catch (_: Exception) {
+            try {
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                invoke.resolve(JSObject())
+            } catch (e: Exception) {
+                invoke.reject("Failed to open overlay settings: ${e.message}")
             }
         }
     }
@@ -1122,6 +1167,15 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
+        if (hasOverlayPermission()) {
+            synchronized(promptLock) {
+                pendingPrompt = prompt
+            }
+            showSystemOverlayPrompt(prompt)
+            invoke.resolve(JSObject().apply { put("shown", true) })
+            return
+        }
+
         val posted = postIncomingHeadsUpNotification(prompt)
         if (posted) {
             synchronized(promptLock) {
@@ -1172,6 +1226,248 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         val osSuffix = if (prompt.senderOs.isNotBlank()) " (${prompt.senderOs})" else ""
         val sizeSuffix = if (sizeStr.isNotEmpty()) " ($sizeStr)" else ""
         return "${prompt.senderName}$osSuffix wants to send $kindLabel:\n\n${prompt.fileName}$sizeSuffix"
+    }
+
+    private fun dp(context: Context, value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            context.resources.displayMetrics
+        ).toInt()
+
+    private fun removeOverlayView(view: View?) {
+        if (view == null) return
+        mainHandler.post {
+            try {
+                val wm = activity.applicationContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                if (view.isAttachedToWindow) {
+                    wm?.removeViewImmediate(view)
+                } else {
+                    wm?.removeView(view)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun showSystemOverlayPrompt(prompt: PendingIncomingPrompt) {
+        val appContext = activity.applicationContext
+        mainHandler.post {
+            val current = synchronized(promptLock) { pendingPrompt }
+            if (current == null || current.requestId != prompt.requestId) {
+                return@post
+            }
+            if (!hasOverlayPermission()) {
+                postIncomingHeadsUpNotification(prompt)
+                return@post
+            }
+
+            val oldOverlay = synchronized(promptLock) {
+                val prev = activeOverlayView
+                activeOverlayView = null
+                prev
+            }
+            if (oldOverlay != null) {
+                try {
+                    val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                    if (oldOverlay.isAttachedToWindow) wm?.removeViewImmediate(oldOverlay)
+                } catch (_: Exception) {
+                }
+            }
+
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm == null) {
+                postIncomingHeadsUpNotification(prompt)
+                return@post
+            }
+
+            try {
+                val container = FrameLayout(appContext).apply {
+                    setPadding(dp(appContext, 16), dp(appContext, 8), dp(appContext, 16), dp(appContext, 8))
+                }
+
+                val cardBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(appContext, 16).toFloat()
+                    setColor(Color.WHITE)
+                    setStroke(dp(appContext, 1), Color.parseColor("#D8E2F0"))
+                }
+
+                val card = LinearLayout(appContext).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = cardBg
+                    elevation = dp(appContext, 12).toFloat()
+                    setPadding(
+                        dp(appContext, 18),
+                        dp(appContext, 16),
+                        dp(appContext, 18),
+                        dp(appContext, 16)
+                    )
+                }
+
+                val titleView = TextView(appContext).apply {
+                    text = "Incoming Nearby Transfer"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#111827"))
+                }
+                card.addView(titleView)
+
+                val osSuffix = if (prompt.senderOs.isNotBlank()) " (${prompt.senderOs})" else ""
+                val senderView = TextView(appContext).apply {
+                    text = "From ${prompt.senderName}$osSuffix"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(Color.parseColor("#4B5563"))
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.topMargin = dp(appContext, 4)
+                    layoutParams = lp
+                }
+                card.addView(senderView)
+
+                val fileBoxBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(appContext, 10).toFloat()
+                    setColor(Color.parseColor("#F3F6FA"))
+                }
+                val fileBox = LinearLayout(appContext).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = fileBoxBg
+                    setPadding(dp(appContext, 12), dp(appContext, 10), dp(appContext, 12), dp(appContext, 10))
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.topMargin = dp(appContext, 10)
+                    layoutParams = lp
+                }
+
+                val fileNameView = TextView(appContext).apply {
+                    text = prompt.fileName
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#111827"))
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                }
+                fileBox.addView(fileNameView)
+
+                val kindLabel = if (prompt.isFolder) "Folder" else "File"
+                val sizeStr = formatByteSize(prompt.totalSize)
+                val metaView = TextView(appContext).apply {
+                    text = if (sizeStr.isNotEmpty()) "$kindLabel · $sizeStr" else kindLabel
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(Color.parseColor("#6B7280"))
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.topMargin = dp(appContext, 2)
+                    layoutParams = lp
+                }
+                fileBox.addView(metaView)
+                card.addView(fileBox)
+
+                val buttonRow = LinearLayout(appContext).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.topMargin = dp(appContext, 14)
+                    layoutParams = lp
+                }
+
+                val declineBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(appContext, 10).toFloat()
+                    setColor(Color.parseColor("#F3F4F6"))
+                }
+                val declineBtn = Button(appContext).apply {
+                    text = "Decline"
+                    isAllCaps = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(Color.parseColor("#374151"))
+                    background = declineBg
+                    minHeight = dp(appContext, 40)
+                    minimumHeight = dp(appContext, 40)
+                    setPadding(dp(appContext, 18), 0, dp(appContext, 18), 0)
+                    val lp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.marginEnd = dp(appContext, 10)
+                    layoutParams = lp
+                    setOnClickListener {
+                        resolveIncomingPrompt(prompt.requestId, false)
+                    }
+                }
+                buttonRow.addView(declineBtn)
+
+                val acceptBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(appContext, 10).toFloat()
+                    setColor(Color.parseColor("#1976D2"))
+                }
+                val acceptBtn = Button(appContext).apply {
+                    text = "Accept"
+                    isAllCaps = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(Color.WHITE)
+                    background = acceptBg
+                    minHeight = dp(appContext, 40)
+                    minimumHeight = dp(appContext, 40)
+                    setPadding(dp(appContext, 20), 0, dp(appContext, 20), 0)
+                    setOnClickListener {
+                        resolveIncomingPrompt(prompt.requestId, true)
+                        try {
+                            val launchIntent = Intent(appContext, activity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            }
+                            appContext.startActivity(launchIntent)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to bring activity to front after overlay accept: ${e.message}")
+                        }
+                    }
+                }
+                buttonRow.addView(acceptBtn)
+                card.addView(buttonRow)
+
+                container.addView(
+                    card,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT
+                    )
+                )
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(appContext, 44)
+                }
+
+                wm.addView(container, params)
+                synchronized(promptLock) {
+                    activeOverlayView = container
+                }
+                Log.i(TAG, "Displayed Android system overlay prompt for req=${prompt.requestId}")
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to show Android system overlay; falling back to notification", e)
+                postIncomingHeadsUpNotification(prompt)
+            }
+        }
     }
 
     private fun showNativeAlertDialog(prompt: PendingIncomingPrompt) {
@@ -1315,6 +1611,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private fun dismissPromptUi(requestId: String?) {
         val toClear: PendingIncomingPrompt?
         val dialogToDismiss: AlertDialog?
+        val overlayToRemove: View?
         synchronized(promptLock) {
             if (requestId != null && pendingPrompt?.requestId != requestId) {
                 return
@@ -1323,6 +1620,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             pendingPrompt = null
             dialogToDismiss = activeDialog
             activeDialog = null
+            overlayToRemove = activeOverlayView
+            activeOverlayView = null
         }
 
         if (toClear != null) {
@@ -1331,6 +1630,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             } catch (_: Exception) {
             }
         }
+        removeOverlayView(overlayToRemove)
         if (dialogToDismiss != null) {
             activity.runOnUiThread {
                 try {
@@ -1346,6 +1646,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     internal fun resolveIncomingPrompt(requestId: String, accepted: Boolean) {
         val matched: PendingIncomingPrompt?
         val dialogToDismiss: AlertDialog?
+        val overlayToRemove: View?
         synchronized(promptLock) {
             if (pendingPrompt?.requestId != requestId) {
                 return
@@ -1354,6 +1655,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             pendingPrompt = null
             dialogToDismiss = activeDialog
             activeDialog = null
+            overlayToRemove = activeOverlayView
+            activeOverlayView = null
         }
 
         if (matched != null) {
@@ -1362,6 +1665,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             } catch (_: Exception) {
             }
         }
+        removeOverlayView(overlayToRemove)
         if (dialogToDismiss != null) {
             activity.runOnUiThread {
                 try {
@@ -1383,9 +1687,14 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     override fun onResume(activity: AppCompatActivity) {
         super.onResume(activity)
         isForeground = true
-        val pending = synchronized(promptLock) {
-            if (activeDialog?.isShowing == true) null else pendingPrompt
+        val overlayToRemove: View?
+        val pending: PendingIncomingPrompt?
+        synchronized(promptLock) {
+            overlayToRemove = activeOverlayView
+            activeOverlayView = null
+            pending = if (activeDialog?.isShowing == true) null else pendingPrompt
         }
+        removeOverlayView(overlayToRemove)
         if (pending != null) {
             showNativeAlertDialog(pending)
         }

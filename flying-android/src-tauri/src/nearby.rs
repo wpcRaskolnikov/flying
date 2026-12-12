@@ -133,6 +133,7 @@ pub struct NearbyServiceState {
     pub bluetooth_enabled: bool,
     pub permissions_granted: bool,
     pub notifications_granted: bool,
+    pub overlay_granted: bool,
     pub peers: Vec<NearbyPeerDto>,
     pub error: Option<String>,
 }
@@ -537,6 +538,20 @@ pub async fn nearby_open_notification_settings(app: AppHandle) -> Result<(), Str
 }
 
 #[tauri::command]
+pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        app.ble()
+            .open_overlay_settings()
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn respond_incoming_transfer(
     state: State<'_, Arc<NearbyState>>,
     request_id: String,
@@ -683,6 +698,7 @@ async fn build_service_state(
         bluetooth_enabled: perm.bluetooth_enabled,
         permissions_granted: perm.granted,
         notifications_granted: perm.notifications_granted,
+        overlay_granted: perm.overlay_granted,
         peers,
         error,
     })
