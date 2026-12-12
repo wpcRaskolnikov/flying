@@ -1,6 +1,7 @@
 mod collab_server;
 mod discovery;
 mod file_picker;
+mod hotspot;
 mod nearby;
 mod receiver;
 mod room_manager;

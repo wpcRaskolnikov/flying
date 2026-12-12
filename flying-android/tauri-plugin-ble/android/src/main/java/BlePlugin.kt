@@ -1,13 +1,26 @@
 package com.flying.plugin.ble
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import java.net.Inet4Address
+import java.util.concurrent.atomic.AtomicBoolean
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -61,6 +74,13 @@ class ReplySignalArgs {
     var payload: String = ""
 }
 
+@InvokeArg
+class JoinHotspotArgs {
+    var ssid: String = ""
+    var password: String = ""
+    var timeoutMs: Long? = null
+}
+
 private data class PeerRecord(
     val deviceId: String,
     val name: String,
@@ -102,6 +122,18 @@ private class ActiveCentralSession(
                 Manifest.permission.BLUETOOTH_ADVERTISE
             ],
             alias = "ble"
+        ),
+        Permission(
+            strings = [
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            ],
+            alias = "wifi_nearby"
+        ),
+        Permission(
+            strings = [
+                Manifest.permission.ACCESS_FINE_LOCATION
+            ],
+            alias = "wifi_location"
         )
     ]
 )
@@ -134,10 +166,24 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var responsePayload: ByteArray = ByteArray(0)
 
+    // SoftAP Host & Join state
+    private val hotspotLock = Any()
+    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
     private fun hasAllBlePermissions(): Boolean {
         return REQUIRED_BLE_PERMISSIONS.all { perm ->
             ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    private fun hasHotspotHostPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun isBluetoothAdapterEnabled(): Boolean {
@@ -166,7 +212,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun requestBlePermissions(invoke: Invoke) {
-        if (hasAllBlePermissions()) {
+        val needNearbyWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasHotspotHostPermission()
+        if (hasAllBlePermissions() && !needNearbyWifi) {
             invoke.resolve(buildPermissionStatus())
             return
         }
@@ -174,12 +221,258 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
             return
         }
-        requestPermissionForAlias("ble", invoke, "blePermissionsCallback")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isPermissionDeclared("wifi_nearby")) {
+            requestPermissionForAliases(arrayOf("ble", "wifi_nearby"), invoke, "blePermissionsCallback")
+        } else {
+            requestPermissionForAlias("ble", invoke, "blePermissionsCallback")
+        }
     }
 
     @PermissionCallback
     fun blePermissionsCallback(invoke: Invoke) {
         invoke.resolve(buildPermissionStatus())
+    }
+
+    @Command
+    fun startHotspot(invoke: Invoke) {
+        if (!hasHotspotHostPermission()) {
+            val alias = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                "wifi_nearby"
+            } else {
+                "wifi_location"
+            }
+            if (!isPermissionDeclared(alias)) {
+                invoke.reject("Hotspot permission ($alias) is not declared in AndroidManifest.xml")
+                return
+            }
+            requestPermissionForAlias(alias, invoke, "hotspotPermissionCallback")
+            return
+        }
+        startHotspotInternal(invoke)
+    }
+
+    @PermissionCallback
+    fun hotspotPermissionCallback(invoke: Invoke) {
+        if (!hasHotspotHostPermission()) {
+            invoke.reject("Wi-Fi hotspot permission was not granted")
+            return
+        }
+        startHotspotInternal(invoke)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startHotspotInternal(invoke: Invoke) {
+        stopHotspotInternal()
+        val wifiManager = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiManager == null) {
+            invoke.reject("WifiManager is unavailable on this device")
+            return
+        }
+
+        val settled = AtomicBoolean(false)
+        try {
+            wifiManager.startLocalOnlyHotspot(
+                object : WifiManager.LocalOnlyHotspotCallback() {
+                    @Suppress("DEPRECATION")
+                    override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
+                        super.onStarted(reservation)
+                        if (reservation == null) {
+                            if (settled.compareAndSet(false, true)) {
+                                invoke.reject("LocalOnlyHotspot started without a reservation")
+                            }
+                            return
+                        }
+                        synchronized(hotspotLock) {
+                            hotspotReservation = reservation
+                        }
+                        val config = reservation.softApConfiguration
+                        val rawSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            config.wifiSsid?.toString()
+                        } else {
+                            config.ssid
+                        } ?: ""
+                        val ssid = rawSsid.trim().removeSurrounding("\"")
+                        val password = config.passphrase ?: ""
+                        Log.i(TAG, "LocalOnlyHotspot started: ssid=$ssid")
+
+                        if (settled.compareAndSet(false, true)) {
+                            if (ssid.isEmpty() || password.isEmpty()) {
+                                stopHotspotInternal()
+                                invoke.reject("LocalOnlyHotspot returned empty SSID or passphrase")
+                            } else {
+                                val ret = JSObject().apply {
+                                    put("ssid", ssid)
+                                    put("password", password)
+                                }
+                                invoke.resolve(ret)
+                            }
+                        }
+                    }
+
+                    override fun onStopped() {
+                        super.onStopped()
+                        Log.i(TAG, "LocalOnlyHotspot stopped")
+                        synchronized(hotspotLock) {
+                            hotspotReservation = null
+                        }
+                    }
+
+                    override fun onFailed(reason: Int) {
+                        super.onFailed(reason)
+                        val desc = when (reason) {
+                            ERROR_NO_CHANNEL -> "no Wi-Fi channel available"
+                            ERROR_GENERIC -> "generic failure"
+                            ERROR_INCOMPATIBLE_MODE -> "incompatible Wi-Fi mode (turn off system hotspot if active)"
+                            ERROR_TETHERING_DISALLOWED -> "tethering disallowed by policy"
+                            else -> "error code $reason"
+                        }
+                        Log.e(TAG, "LocalOnlyHotspot failed: $desc")
+                        if (settled.compareAndSet(false, true)) {
+                            invoke.reject("Failed to start Android hotspot: $desc")
+                        }
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (e: Throwable) {
+            Log.e(TAG, "Exception starting LocalOnlyHotspot", e)
+            if (settled.compareAndSet(false, true)) {
+                invoke.reject("Failed to start Android hotspot: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun joinHotspot(invoke: Invoke) {
+        val args = invoke.parseArgs(JoinHotspotArgs::class.java)
+        val timeoutMs = args.timeoutMs ?: 40_000L
+
+        stopHotspotInternal()
+
+        val connectivityManager =
+            activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (connectivityManager == null) {
+            invoke.reject("ConnectivityManager is unavailable")
+            return
+        }
+
+        val specifier = WifiNetworkSpecifier.Builder()
+            .setSsid(args.ssid)
+            .setWpa2Passphrase(args.password)
+            .build()
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specifier)
+            .build()
+
+        val settled = AtomicBoolean(false)
+        val timeoutJob = scope.launch {
+            delay(timeoutMs)
+            if (settled.compareAndSet(false, true)) {
+                stopHotspotInternal()
+                invoke.reject("Timed out joining hotspot ${args.ssid}")
+            }
+        }
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                super.onAvailable(network)
+                val bound = connectivityManager.bindProcessToNetwork(network)
+                Log.i(TAG, "Joined hotspot ${args.ssid}, bindProcessToNetwork=$bound")
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                super.onLinkPropertiesChanged(network, linkProperties)
+                val gatewayIp = linkProperties.dhcpServerAddress?.hostAddress
+                    ?: linkProperties.routes
+                        .firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                        ?.gateway?.hostAddress
+                    ?: linkProperties.routes
+                        .firstOrNull { it.gateway is Inet4Address && !(it.gateway as Inet4Address).isAnyLocalAddress }
+                        ?.gateway?.hostAddress
+
+                if (!gatewayIp.isNullOrBlank() && settled.compareAndSet(false, true)) {
+                    timeoutJob.cancel()
+                    Log.i(TAG, "Hotspot ${args.ssid} gateway IP: $gatewayIp")
+                    val ret = JSObject().apply {
+                        put("gatewayIp", gatewayIp)
+                    }
+                    invoke.resolve(ret)
+                }
+            }
+
+            override fun onUnavailable() {
+                super.onUnavailable()
+                if (settled.compareAndSet(false, true)) {
+                    timeoutJob.cancel()
+                    stopHotspotInternal()
+                    invoke.reject("Failed or cancelled joining hotspot ${args.ssid}")
+                }
+            }
+
+            override fun onLost(network: Network) {
+                super.onLost(network)
+                Log.i(TAG, "Lost hotspot network ${args.ssid}")
+                connectivityManager.bindProcessToNetwork(null)
+            }
+        }
+
+        synchronized(hotspotLock) {
+            activeNetworkCallback = callback
+        }
+
+        try {
+            Log.i(TAG, "Requesting WifiNetworkSpecifier for ssid=${args.ssid}")
+            connectivityManager.requestNetwork(request, callback)
+        } catch (e: Throwable) {
+            if (settled.compareAndSet(false, true)) {
+                timeoutJob.cancel()
+                stopHotspotInternal()
+                invoke.reject("Failed to request hotspot network: ${e.message}")
+            }
+        }
+    }
+
+    @Command
+    fun stopHotspot(invoke: Invoke) {
+        stopHotspotInternal()
+        invoke.resolve(JSObject())
+    }
+
+    private fun stopHotspotInternal() {
+        val reservationToClose: WifiManager.LocalOnlyHotspotReservation?
+        val callbackToUnregister: ConnectivityManager.NetworkCallback?
+        synchronized(hotspotLock) {
+            reservationToClose = hotspotReservation
+            hotspotReservation = null
+            callbackToUnregister = activeNetworkCallback
+            activeNetworkCallback = null
+        }
+
+        try {
+            reservationToClose?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing LocalOnlyHotspotReservation: ${e.message}")
+        }
+
+        val connectivityManager =
+            activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (connectivityManager != null) {
+            try {
+                connectivityManager.bindProcessToNetwork(null)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error unbinding process from hotspot network: ${e.message}")
+            }
+            if (callbackToUnregister != null) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(callbackToUnregister)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error unregistering hotspot NetworkCallback: ${e.message}")
+                }
+            }
+        }
     }
 
     @Command
@@ -421,6 +714,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onDestroy(activity: AppCompatActivity) {
         super.onDestroy(activity)
+        stopHotspotInternal()
         scope.launch {
             stopInternal()
         }

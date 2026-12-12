@@ -125,11 +125,7 @@ function IncomingTransferDialog() {
   const displaySender = receiveStatus?.senderName ?? request?.senderName ?? "";
   const formattedSize = request ? formatBytes(request.totalSize) : "";
   const channelLabel =
-    receiveStatus?.channel === "lan"
-      ? "LAN Direct"
-      : receiveStatus?.channel === "hotspot"
-        ? "Hotspot Direct"
-        : null;
+    receiveStatus?.channel === "hotspot" ? "Hotspot Direct" : null;
 
   return (
     <Dialog
@@ -173,7 +169,7 @@ function IncomingTransferDialog() {
           {receiveStatus?.status === "connecting" && (
             <Stack spacing={0.5}>
               <Typography variant="body2" color="text.secondary">
-                Connecting over local network…
+                {receiveStatus.message || "Connecting via temporary hotspot…"}
               </Typography>
               <LinearProgress />
             </Stack>

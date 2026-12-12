@@ -144,4 +144,26 @@ impl<R: Runtime> Ble<R> {
             .await?;
         Ok(())
     }
+
+    pub async fn start_hotspot(&self) -> Result<HotspotCredentialsDto> {
+        self.0
+            .run_mobile_plugin_async("startHotspot", EmptyArgs {})
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn join_hotspot(&self, req: JoinHotspotRequest) -> Result<JoinHotspotResponse> {
+        self.0
+            .run_mobile_plugin_async("joinHotspot", req)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn stop_hotspot(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .0
+            .run_mobile_plugin_async("stopHotspot", EmptyArgs {})
+            .await?;
+        Ok(())
+    }
 }

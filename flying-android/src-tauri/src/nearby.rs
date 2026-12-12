@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::{agreement, hkdf, rand as ring_rand};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
@@ -16,9 +17,10 @@ use tauri_plugin_ble::{
 use tauri_plugin_store::StoreExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
-use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+use crate::hotspot::{should_host_hotspot, HotspotSession};
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
@@ -31,9 +33,9 @@ const KEY_NEARBY_ENABLED: &str = "nearby_enabled";
 const PEER_TTL: Duration = Duration::from_secs(15);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-const LAN_CONNECT_TIMEOUT_MS: u64 = 2_500;
-const LAN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_ADVERTISED_LAN_ADDRS: usize = 4;
+const HOTSPOT_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const HOTSPOT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
+const HOTSPOT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
 pub const EVENT_INCOMING_REQUEST: &str = "incoming-transfer-request";
@@ -41,7 +43,7 @@ pub const EVENT_SEND_STATUS: &str = "nearby-send-status";
 pub const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
 
 // ---------------------------------------------------------------------------
-// Wire signaling protocol over BLE GATT (pure BLE, zero mDNS)
+// Wire signaling protocol over BLE GATT (pure BLE -> SoftAP direct transfer)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +58,6 @@ enum SignalMessage {
         total_size: u64,
         is_folder: bool,
         x25519_pubkey: String,
-        has_lan_ip: bool,
     },
     TransferDecision {
         request_id: String,
@@ -64,13 +65,28 @@ enum SignalMessage {
         receiver_os: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         x25519_pubkey: Option<String>,
-        lan_addrs: Vec<String>,
+        /// "receiver" | "sender"
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hotspot_host: Option<String>,
+        /// AES-256-GCM encrypted `HotspotCredentials` when receiver hosts the SoftAP.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hotspot_enc: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    LanUnreachable {
+    /// Sent by Sender over the kept-alive BLE link when Sender is chosen as the SoftAP Host.
+    HotspotReady {
         request_id: String,
+        hotspot_enc: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HotspotCredentials {
+    ssid: String,
+    password: String,
+    port: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +187,8 @@ pub struct NearbyState {
     lifecycle_lock: AsyncMutex<()>,
     peers: StdMutex<HashMap<String, TrackedPeer>>,
     pending_incoming: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
-    active_lan_waits: StdMutex<HashMap<String, oneshot::Sender<()>>>,
+    /// Receivers waiting for a Sender-hosted `HotspotReady { request_id, hotspot_enc }` message.
+    pending_hotspot_ready: StdMutex<HashMap<String, oneshot::Sender<String>>>,
 }
 
 impl NearbyState {
@@ -184,7 +201,7 @@ impl NearbyState {
             lifecycle_lock: AsyncMutex::new(()),
             peers: StdMutex::new(HashMap::new()),
             pending_incoming: StdMutex::new(HashMap::new()),
-            active_lan_waits: StdMutex::new(HashMap::new()),
+            pending_hotspot_ready: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -238,7 +255,7 @@ pub fn setup(app: &AppHandle) {
         }
     });
 
-    // 2. Listen for inbound BLE GATT signals (TransferOffer / LanUnreachable)
+    // 2. Listen for inbound BLE GATT signals (TransferOffer / HotspotReady)
     let app_signal = app.clone();
     let state_signal = state.clone();
     app.listen(EVENT_SIGNAL_RECEIVED, move |event| {
@@ -379,7 +396,6 @@ pub async fn nearby_update_config(
             start_ble_internal(&app, state.inner(), true).await?;
         }
         None if name_changed && *state.running.lock().unwrap() => {
-            // Restart peripheral advertising so the updated device name is broadcast.
             start_ble_internal(&app, state.inner(), false).await?;
         }
         None => {}
@@ -540,7 +556,7 @@ async fn build_service_state(
 }
 
 // ---------------------------------------------------------------------------
-// Inbound transfer flow (Receiver)
+// Inbound transfer flow (Receiver) — pure SoftAP
 // ---------------------------------------------------------------------------
 
 async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payload: String) {
@@ -553,14 +569,20 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
     };
 
     match msg {
-        SignalMessage::LanUnreachable { request_id } => {
-            if let Some(cancel_tx) = state.active_lan_waits.lock().unwrap().remove(&request_id) {
-                let _ = cancel_tx.send(());
+        SignalMessage::HotspotReady {
+            request_id,
+            hotspot_enc,
+        } => {
+            if let Some(tx) = state
+                .pending_hotspot_ready
+                .lock()
+                .unwrap()
+                .remove(&request_id)
+            {
+                let _ = tx.send(hotspot_enc);
             }
         }
-        SignalMessage::TransferDecision { .. } => {
-            // Decisions are handled on the Central notify stream inside `send_signal`.
-        }
+        SignalMessage::TransferDecision { .. } => {}
         SignalMessage::TransferOffer {
             request_id,
             sender_device_id,
@@ -570,7 +592,6 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             total_size,
             is_folder,
             x25519_pubkey,
-            has_lan_ip,
         } => {
             let (tx, rx) = oneshot::channel::<bool>();
             state
@@ -583,7 +604,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 request_id: request_id.clone(),
                 sender_device_id,
                 sender_name: sender_name.clone(),
-                sender_os,
+                sender_os: sender_os.clone(),
                 file_name: file_name.clone(),
                 total_size,
                 is_folder,
@@ -600,17 +621,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             };
 
             if !accepted {
-                let decision = SignalMessage::TransferDecision {
-                    request_id: request_id.clone(),
-                    accepted: false,
-                    receiver_os: local_os_name().to_string(),
-                    x25519_pubkey: None,
-                    lan_addrs: Vec::new(),
-                    reason: Some("Declined by receiver".to_string()),
-                };
-                if let Ok(payload) = serde_json::to_string(&decision) {
-                    let _ = app.ble().reply_signal(ReplySignalRequest { payload }).await;
-                }
+                reply_decision_error(&app, &request_id, "Declined by receiver").await;
                 emit_receive_status(
                     &app,
                     &request_id,
@@ -624,10 +635,11 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 return;
             }
 
-            // Accepted: bind random TCP port, derive one-time password, reply via BLE Notify.
-            let listener = match flying::create_listener(0) {
-                Ok(l) => l,
+            let receiver_os = local_os_name();
+            let receiver_hosts = match should_host_hotspot(receiver_os, &sender_os, true) {
+                Ok(h) => h,
                 Err(e) => {
+                    reply_decision_error(&app, &request_id, &e).await;
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -636,24 +648,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         "error",
                         None,
                         None,
-                        Some(format!("Failed to bind receiver port: {e}")),
-                    );
-                    return;
-                }
-            };
-
-            let port = match listener.local_addr() {
-                Ok(addr) => addr.port(),
-                Err(e) => {
-                    emit_receive_status(
-                        &app,
-                        &request_id,
-                        &sender_name,
-                        &file_name,
-                        "error",
-                        None,
-                        None,
-                        Some(format!("Failed to inspect receiver port: {e}")),
+                        Some(e),
                     );
                     return;
                 }
@@ -662,6 +657,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             let (priv_key, pub_b64) = match generate_x25519_keypair() {
                 Ok(pair) => pair,
                 Err(e) => {
+                    reply_decision_error(&app, &request_id, &e).await;
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -670,7 +666,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         "error",
                         None,
                         None,
-                        Some(format!("Key generation failed: {e}")),
+                        Some(e),
                     );
                     return;
                 }
@@ -679,6 +675,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             let secrets = match derive_session_secrets(priv_key, &x25519_pubkey, &request_id) {
                 Ok(s) => s,
                 Err(e) => {
+                    reply_decision_error(&app, &request_id, &e).await;
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -687,38 +684,120 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         "error",
                         None,
                         None,
-                        Some(format!("Key exchange failed: {e}")),
+                        Some(e),
                     );
                     return;
                 }
             };
 
-            let lan_addrs: Vec<String> = if has_lan_ip {
-                collect_local_lan_ips()
-                    .into_iter()
-                    .take(MAX_ADVERTISED_LAN_ADDRS)
-                    .map(|ip| SocketAddr::new(ip, port).to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let (stream, hotspot_session) = if receiver_hosts {
+                // Case A: Receiver hosts the temporary SoftAP and listens on TCP.
+                emit_receive_status(
+                    &app,
+                    &request_id,
+                    &sender_name,
+                    &file_name,
+                    "connecting",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some("Starting temporary Wi-Fi hotspot…".to_string()),
+                );
 
-            eprintln!(
-                "[nearby] receiver accepted request={request_id}, listening on port {port}, advertising lan_addrs={lan_addrs:?}"
-            );
+                let listener = match flying::create_listener(0) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let msg = format!("Failed to bind receiver port: {e}");
+                        reply_decision_error(&app, &request_id, &msg).await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(msg),
+                        );
+                        return;
+                    }
+                };
+                let port = match listener.local_addr() {
+                    Ok(addr) => addr.port(),
+                    Err(e) => {
+                        let msg = format!("Failed to inspect receiver port: {e}");
+                        reply_decision_error(&app, &request_id, &msg).await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(msg),
+                        );
+                        return;
+                    }
+                };
 
-            let decision = SignalMessage::TransferDecision {
-                request_id: request_id.clone(),
-                accepted: true,
-                receiver_os: local_os_name().to_string(),
-                x25519_pubkey: Some(pub_b64),
-                lan_addrs: lan_addrs.clone(),
-                reason: None,
-            };
+                let (host_info, session) = match HotspotSession::start_host(&app).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        reply_decision_error(&app, &request_id, &e).await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(e),
+                        );
+                        return;
+                    }
+                };
 
-            let payload = match serde_json::to_string(&decision) {
-                Ok(p) => p,
-                Err(e) => {
+                eprintln!(
+                    "[nearby] receiver hosting SoftAP ssid={} port={port} for request={request_id}",
+                    host_info.ssid
+                );
+
+                let creds = HotspotCredentials {
+                    ssid: host_info.ssid,
+                    password: host_info.password,
+                    port,
+                };
+                let hotspot_enc = match encrypt_hotspot_credentials(&secrets.hotspot_key, &creds) {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        session.stop().await;
+                        reply_decision_error(&app, &request_id, &e).await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(e),
+                        );
+                        return;
+                    }
+                };
+
+                let decision = SignalMessage::TransferDecision {
+                    request_id: request_id.clone(),
+                    accepted: true,
+                    receiver_os: receiver_os.to_string(),
+                    x25519_pubkey: Some(pub_b64),
+                    hotspot_host: Some("receiver".to_string()),
+                    hotspot_enc: Some(hotspot_enc),
+                    reason: None,
+                };
+                if let Err(e) = reply_signal_msg(&app, &decision).await {
+                    session.stop().await;
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -726,79 +805,77 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         &file_name,
                         "error",
                         None,
-                        None,
-                        Some(format!("Failed to serialize decision: {e}")),
+                        Some("hotspot".to_string()),
+                        Some(e),
                     );
                     return;
                 }
-            };
 
-            if let Err(e) = app.ble().reply_signal(ReplySignalRequest { payload }).await {
                 emit_receive_status(
                     &app,
                     &request_id,
                     &sender_name,
                     &file_name,
-                    "error",
+                    "connecting",
                     None,
-                    None,
-                    Some(format!("Failed to reply over BLE: {e}")),
+                    Some("hotspot".to_string()),
+                    Some("Waiting for sender to join hotspot…".to_string()),
                 );
-                return;
-            }
 
-            if lan_addrs.is_empty() {
-                emit_receive_status(
-                    &app,
-                    &request_id,
-                    &sender_name,
-                    &file_name,
-                    "error",
-                    None,
-                    None,
-                    Some(
-                        "Not on a local network (SoftAP hotspot fallback will be added in Phase 4)"
-                            .to_string(),
-                    ),
-                );
-                return;
-            }
-
-            emit_receive_status(
-                &app,
-                &request_id,
-                &sender_name,
-                &file_name,
-                "connecting",
-                None,
-                Some("lan".to_string()),
-                None,
-            );
-
-            let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-            state
-                .active_lan_waits
-                .lock()
-                .unwrap()
-                .insert(request_id.clone(), cancel_tx);
-
-            let accept_res = tokio::select! {
-                res = tokio::time::timeout(LAN_ACCEPT_TIMEOUT, listener.accept()) => {
-                    match res {
-                        Ok(Ok((stream, _))) => Ok(stream),
-                        Ok(Err(e)) => Err(format!("TCP accept failed: {e}")),
-                        Err(_) => Err("Timed out waiting for sender on local network".to_string()),
+                match tokio::time::timeout(HOTSPOT_ACCEPT_TIMEOUT, listener.accept()).await {
+                    Ok(Ok((s, peer_addr))) => {
+                        eprintln!("[nearby] receiver accepted SoftAP TCP from {peer_addr}");
+                        (s, session)
+                    }
+                    Ok(Err(e)) => {
+                        session.stop().await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(format!("TCP accept failed: {e}")),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        session.stop().await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some("Timed out waiting for sender to connect to hotspot".to_string()),
+                        );
+                        return;
                     }
                 }
-                _ = &mut cancel_rx => {
-                    Err("Sender could not reach this device on the local network (different Wi-Fi or AP isolation)".to_string())
-                }
-            };
-            state.active_lan_waits.lock().unwrap().remove(&request_id);
+            } else {
+                // Case B: Sender hosts the temporary SoftAP; Receiver waits for `HotspotReady`, then joins.
+                let (ready_tx, ready_rx) = oneshot::channel::<String>();
+                state
+                    .pending_hotspot_ready
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.clone(), ready_tx);
 
-            let stream = match accept_res {
-                Ok(s) => s,
-                Err(msg) => {
+                let decision = SignalMessage::TransferDecision {
+                    request_id: request_id.clone(),
+                    accepted: true,
+                    receiver_os: receiver_os.to_string(),
+                    x25519_pubkey: Some(pub_b64),
+                    hotspot_host: Some("sender".to_string()),
+                    hotspot_enc: None,
+                    reason: None,
+                };
+                if let Err(e) = reply_signal_msg(&app, &decision).await {
+                    state.pending_hotspot_ready.lock().unwrap().remove(&request_id);
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -806,10 +883,106 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         &file_name,
                         "error",
                         None,
-                        None,
-                        Some(msg),
+                        Some("hotspot".to_string()),
+                        Some(e),
                     );
                     return;
+                }
+
+                emit_receive_status(
+                    &app,
+                    &request_id,
+                    &sender_name,
+                    &file_name,
+                    "connecting",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some("Waiting for sender's temporary hotspot…".to_string()),
+                );
+
+                let hotspot_enc =
+                    match tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, ready_rx).await {
+                        Ok(Ok(enc)) => enc,
+                        _ => {
+                            state.pending_hotspot_ready.lock().unwrap().remove(&request_id);
+                            emit_receive_status(
+                                &app,
+                                &request_id,
+                                &sender_name,
+                                &file_name,
+                                "error",
+                                None,
+                                Some("hotspot".to_string()),
+                                Some("Timed out waiting for sender hotspot credentials".to_string()),
+                            );
+                            return;
+                        }
+                    };
+
+                let creds = match decrypt_hotspot_credentials(&secrets.hotspot_key, &hotspot_enc) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(e),
+                        );
+                        return;
+                    }
+                };
+
+                emit_receive_status(
+                    &app,
+                    &request_id,
+                    &sender_name,
+                    &file_name,
+                    "connecting",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(format!("Joining hotspot {}…", creds.ssid)),
+                );
+
+                let (joined, session) =
+                    match HotspotSession::join(&app, &creds.ssid, &creds.password).await {
+                        Ok(res) => res,
+                        Err(e) => {
+                            emit_receive_status(
+                                &app,
+                                &request_id,
+                                &sender_name,
+                                &file_name,
+                                "error",
+                                None,
+                                Some("hotspot".to_string()),
+                                Some(e),
+                            );
+                            return;
+                        }
+                    };
+
+                match connect_gateway_tcp(&joined.gateway_ip, creds.port, HOTSPOT_TCP_CONNECT_TIMEOUT)
+                    .await
+                {
+                    Ok(s) => (s, session),
+                    Err(e) => {
+                        session.stop().await;
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some(e),
+                        );
+                        return;
+                    }
                 }
             };
 
@@ -818,6 +991,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             let output_dir = match crate::utils::get_default_folder(app.clone()) {
                 Ok(dir) => PathBuf::from(dir),
                 Err(e) => {
+                    hotspot_session.stop().await;
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -825,7 +999,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         &file_name,
                         "error",
                         None,
-                        Some("lan".to_string()),
+                        Some("hotspot".to_string()),
                         Some(format!("Failed to resolve download folder: {e}")),
                     );
                     return;
@@ -839,7 +1013,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 &file_name,
                 "transferring",
                 Some(0),
-                Some("lan".to_string()),
+                Some("hotspot".to_string()),
                 None,
             );
 
@@ -857,7 +1031,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         &file_prog,
                         "transferring",
                         Some(pct),
-                        Some("lan".to_string()),
+                        Some("hotspot".to_string()),
                         None,
                     );
                 }
@@ -872,6 +1046,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             .await;
 
             let _ = prog_task.await;
+            hotspot_session.stop().await;
 
             match recv_res {
                 Ok(()) => emit_receive_status(
@@ -881,7 +1056,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                     &file_name,
                     "completed",
                     Some(100),
-                    Some("lan".to_string()),
+                    Some("hotspot".to_string()),
                     Some(format!("Saved to {}", output_dir.display())),
                 ),
                 Err(e) => emit_receive_status(
@@ -891,7 +1066,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                     &file_name,
                     "error",
                     None,
-                    Some("lan".to_string()),
+                    Some("hotspot".to_string()),
                     Some(format!("Receive failed: {e}")),
                 ),
             }
@@ -900,7 +1075,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
 }
 
 // ---------------------------------------------------------------------------
-// Outbound transfer flow (Sender)
+// Outbound transfer flow (Sender) — pure SoftAP
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -938,25 +1113,22 @@ async fn run_outbound_transfer(
                 "error",
                 None,
                 None,
-                Some(format!("Key generation failed: {e}")),
+                Some(e),
             );
             return;
         }
     };
 
-    let local_lan_ips = collect_local_lan_ips();
-    let has_lan_ip = !local_lan_ips.is_empty();
-
+    let sender_os = local_os_name();
     let offer = SignalMessage::TransferOffer {
         request_id: request_id.clone(),
         sender_device_id,
         sender_name,
-        sender_os: local_os_name().to_string(),
+        sender_os: sender_os.to_string(),
         file_name,
         total_size,
         is_folder,
         x25519_pubkey: pub_b64,
-        has_lan_ip,
     };
 
     let offer_json = match serde_json::to_string(&offer) {
@@ -975,13 +1147,13 @@ async fn run_outbound_transfer(
         }
     };
 
-    // Keep BLE GATT alive across LAN connect so Phase 4 can trigger SoftAP without reconnecting.
+    // Keep BLE alive so if Sender hosts the SoftAP we can send `HotspotReady` without reconnecting.
     let t_offer = Instant::now();
     eprintln!(
-        "[nearby] sending TransferOffer request={request_id} to {} ({}), has_lan_ip={has_lan_ip}",
+        "[nearby] sending TransferOffer request={request_id} to {} ({})",
         peer.name, ble_address
     );
-    let signal_res = app
+    let response = match app
         .ble()
         .send_signal(SendSignalRequest {
             ble_address: ble_address.clone(),
@@ -990,14 +1162,12 @@ async fn run_outbound_transfer(
             keep_alive: Some(true),
             wait_for_response: Some(true),
         })
-        .await;
-
-    let response = match signal_res {
+        .await
+    {
         Ok(r) => {
             eprintln!(
-                "[nearby] received BLE response for request={request_id} in {}ms ({}B)",
-                t_offer.elapsed().as_millis(),
-                r.payload.len()
+                "[nearby] received TransferDecision for request={request_id} in {}ms",
+                t_offer.elapsed().as_millis()
             );
             r
         }
@@ -1016,44 +1186,52 @@ async fn run_outbound_transfer(
         }
     };
 
-    let decision = match serde_json::from_str::<SignalMessage>(&response.payload) {
-        Ok(SignalMessage::TransferDecision {
-            request_id: resp_id,
-            accepted,
-            receiver_os: _,
-            x25519_pubkey,
-            lan_addrs,
-            reason,
-        }) if resp_id == request_id => (accepted, x25519_pubkey, lan_addrs, reason),
-        Ok(_) => {
-            disconnect_ble_best_effort(&app, &ble_address).await;
-            emit_send_status(
-                &app,
-                &device_id,
-                &request_id,
-                "error",
-                None,
-                None,
-                Some("Unexpected BLE response message".to_string()),
-            );
-            return;
-        }
-        Err(e) => {
-            disconnect_ble_best_effort(&app, &ble_address).await;
-            emit_send_status(
-                &app,
-                &device_id,
-                &request_id,
-                "error",
-                None,
-                None,
-                Some(format!("Invalid BLE response JSON: {e}")),
-            );
-            return;
-        }
-    };
+    let (accepted, receiver_os, receiver_pub_opt, hotspot_host, hotspot_enc_opt, reason) =
+        match serde_json::from_str::<SignalMessage>(&response.payload) {
+            Ok(SignalMessage::TransferDecision {
+                request_id: resp_id,
+                accepted,
+                receiver_os,
+                x25519_pubkey,
+                hotspot_host,
+                hotspot_enc,
+                reason,
+            }) if resp_id == request_id => (
+                accepted,
+                receiver_os,
+                x25519_pubkey,
+                hotspot_host,
+                hotspot_enc,
+                reason,
+            ),
+            Ok(_) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    None,
+                    Some("Unexpected BLE response message".to_string()),
+                );
+                return;
+            }
+            Err(e) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    None,
+                    Some(format!("Invalid BLE response JSON: {e}")),
+                );
+                return;
+            }
+        };
 
-    let (accepted, receiver_pub_opt, lan_addrs, reason) = decision;
     if !accepted {
         disconnect_ble_best_effort(&app, &ble_address).await;
         emit_send_status(
@@ -1093,86 +1271,290 @@ async fn run_outbound_transfer(
                 "error",
                 None,
                 None,
-                Some(format!("Key derivation failed: {e}")),
+                Some(e),
             );
             return;
         }
     };
 
-    // Fast same-LAN connect (0ms skip if either side has no LAN IP; 500ms concurrent race otherwise).
-    let local_v4s: Vec<Ipv4Addr> = local_lan_ips
-        .iter()
-        .filter_map(|ip| match ip {
-            IpAddr::V4(v4) => Some(*v4),
-            IpAddr::V6(_) => None,
-        })
-        .collect();
-    let prioritized = if has_lan_ip {
-        prioritize_lan_addrs(&lan_addrs, &local_v4s)
-    } else {
-        Vec::new()
+    let sender_hosts = match hotspot_host.as_deref() {
+        Some("sender") => true,
+        Some("receiver") => false,
+        _ => match should_host_hotspot(sender_os, &receiver_os, false) {
+            Ok(h) => h,
+            Err(e) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    None,
+                    Some(e),
+                );
+                return;
+            }
+        },
     };
 
-    eprintln!(
-        "[nearby] attempting LAN TCP connect for request={request_id}: candidates={prioritized:?} (local_v4s={local_v4s:?})"
-    );
-
-    emit_send_status(
-        &app,
-        &device_id,
-        &request_id,
-        "connecting",
-        None,
-        Some("lan".to_string()),
-        None,
-    );
-
-    let t_lan = Instant::now();
-    let stream = connect_lan_fast(prioritized, LAN_CONNECT_TIMEOUT_MS).await;
-
-    let Some(stream) = stream else {
-        eprintln!(
-            "[nearby] LAN TCP connect failed for request={request_id} after {}ms",
-            t_lan.elapsed().as_millis()
-        );
-        // Notify receiver immediately over the still-open BLE connection so it stops waiting on TCP.
-        if let Ok(payload) = serde_json::to_string(&SignalMessage::LanUnreachable {
-            request_id: request_id.clone(),
-        }) {
-            let _ = app
-                .ble()
-                .send_signal(SendSignalRequest {
-                    ble_address: ble_address.clone(),
-                    payload,
-                    timeout_ms: Some(2_000),
-                    keep_alive: Some(false),
-                    wait_for_response: Some(false),
-                })
-                .await;
-        }
-        disconnect_ble_best_effort(&app, &ble_address).await;
+    let (stream, hotspot_session) = if sender_hosts {
+        // Case B: Sender hosts the temporary SoftAP, sends encrypted credentials over BLE, accepts TCP.
         emit_send_status(
             &app,
             &device_id,
             &request_id,
-            "error",
+            "connecting",
             None,
-            None,
-            Some(
-                "Devices are not reachable on the same LAN (SoftAP hotspot fallback coming in Phase 4)"
-                    .to_string(),
-            ),
+            Some("hotspot".to_string()),
+            Some("Starting temporary Wi-Fi hotspot…".to_string()),
         );
-        return;
+
+        let listener = match flying::create_listener(0) {
+            Ok(l) => l,
+            Err(e) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(format!("Failed to bind sender port: {e}")),
+                );
+                return;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(e) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(format!("Failed to inspect sender port: {e}")),
+                );
+                return;
+            }
+        };
+
+        let (host_info, session) = match HotspotSession::start_host(&app).await {
+            Ok(res) => res,
+            Err(e) => {
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(e),
+                );
+                return;
+            }
+        };
+
+        eprintln!(
+            "[nearby] sender hosting SoftAP ssid={} port={port} for request={request_id}",
+            host_info.ssid
+        );
+
+        let creds = HotspotCredentials {
+            ssid: host_info.ssid,
+            password: host_info.password,
+            port,
+        };
+        let hotspot_enc = match encrypt_hotspot_credentials(&secrets.hotspot_key, &creds) {
+            Ok(enc) => enc,
+            Err(e) => {
+                session.stop().await;
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(e),
+                );
+                return;
+            }
+        };
+
+        let ready_json = match serde_json::to_string(&SignalMessage::HotspotReady {
+            request_id: request_id.clone(),
+            hotspot_enc,
+        }) {
+            Ok(j) => j,
+            Err(e) => {
+                session.stop().await;
+                disconnect_ble_best_effort(&app, &ble_address).await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(format!("Failed to serialize HotspotReady: {e}")),
+                );
+                return;
+            }
+        };
+
+        if let Err(e) = app
+            .ble()
+            .send_signal(SendSignalRequest {
+                ble_address: ble_address.clone(),
+                payload: ready_json,
+                timeout_ms: Some(10_000),
+                keep_alive: Some(false),
+                wait_for_response: Some(false),
+            })
+            .await
+        {
+            session.stop().await;
+            disconnect_ble_best_effort(&app, &ble_address).await;
+            emit_send_status(
+                &app,
+                &device_id,
+                &request_id,
+                "error",
+                None,
+                Some("hotspot".to_string()),
+                Some(format!("Failed to deliver hotspot credentials over BLE: {e}")),
+            );
+            return;
+        }
+
+        emit_send_status(
+            &app,
+            &device_id,
+            &request_id,
+            "connecting",
+            None,
+            Some("hotspot".to_string()),
+            Some("Waiting for receiver to join hotspot…".to_string()),
+        );
+
+        match tokio::time::timeout(HOTSPOT_ACCEPT_TIMEOUT, listener.accept()).await {
+            Ok(Ok((s, peer_addr))) => {
+                eprintln!("[nearby] sender accepted SoftAP TCP from {peer_addr}");
+                (s, session)
+            }
+            Ok(Err(e)) => {
+                session.stop().await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(format!("TCP accept failed: {e}")),
+                );
+                return;
+            }
+            Err(_) => {
+                session.stop().await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some("Timed out waiting for receiver to join hotspot".to_string()),
+                );
+                return;
+            }
+        }
+    } else {
+        // Case A: Receiver hosted the SoftAP; BLE is no longer needed, disconnect and join SoftAP.
+        disconnect_ble_best_effort(&app, &ble_address).await;
+
+        let Some(hotspot_enc) = hotspot_enc_opt else {
+            emit_send_status(
+                &app,
+                &device_id,
+                &request_id,
+                "error",
+                None,
+                Some("hotspot".to_string()),
+                Some("Receiver did not send hotspot credentials".to_string()),
+            );
+            return;
+        };
+
+        let creds = match decrypt_hotspot_credentials(&secrets.hotspot_key, &hotspot_enc) {
+            Ok(c) => c,
+            Err(e) => {
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(e),
+                );
+                return;
+            }
+        };
+
+        emit_send_status(
+            &app,
+            &device_id,
+            &request_id,
+            "connecting",
+            None,
+            Some("hotspot".to_string()),
+            Some(format!("Joining hotspot {}…", creds.ssid)),
+        );
+
+        let (joined, session) =
+            match HotspotSession::join(&app, &creds.ssid, &creds.password).await {
+                Ok(res) => res,
+                Err(e) => {
+                    emit_send_status(
+                        &app,
+                        &device_id,
+                        &request_id,
+                        "error",
+                        None,
+                        Some("hotspot".to_string()),
+                        Some(e),
+                    );
+                    return;
+                }
+            };
+
+        match connect_gateway_tcp(&joined.gateway_ip, creds.port, HOTSPOT_TCP_CONNECT_TIMEOUT).await
+        {
+            Ok(s) => (s, session),
+            Err(e) => {
+                session.stop().await;
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(e),
+                );
+                return;
+            }
+        }
     };
 
-    // LAN TCP connected — release BLE and run unmodified flying core library!
-    eprintln!(
-        "[nearby] LAN TCP connected to {:?} in {}ms",
-        stream.peer_addr().ok(),
-        t_lan.elapsed().as_millis()
-    );
-    disconnect_ble_best_effort(&app, &ble_address).await;
     let _ = stream.set_nodelay(true);
 
     emit_send_status(
@@ -1181,7 +1563,7 @@ async fn run_outbound_transfer(
         &request_id,
         "transferring",
         Some(0),
-        Some("lan".to_string()),
+        Some("hotspot".to_string()),
         None,
     );
 
@@ -1197,7 +1579,7 @@ async fn run_outbound_transfer(
                 &req_prog,
                 "transferring",
                 Some(pct),
-                Some("lan".to_string()),
+                Some("hotspot".to_string()),
                 None,
             );
         }
@@ -1233,6 +1615,7 @@ async fn run_outbound_transfer(
     };
 
     let _ = prog_task.await;
+    hotspot_session.stop().await;
 
     match send_res {
         Ok(()) => emit_send_status(
@@ -1241,7 +1624,7 @@ async fn run_outbound_transfer(
             &request_id,
             "completed",
             Some(100),
-            Some("lan".to_string()),
+            Some("hotspot".to_string()),
             None,
         ),
         Err(e) => emit_send_status(
@@ -1250,10 +1633,71 @@ async fn run_outbound_transfer(
             &request_id,
             "error",
             None,
-            Some("lan".to_string()),
+            Some("hotspot".to_string()),
             Some(e),
         ),
     }
+}
+
+async fn connect_gateway_tcp(
+    gateway_ip: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let ip: std::net::IpAddr = gateway_ip
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid hotspot gateway IP '{gateway_ip}': {e}"))?;
+    let addr = SocketAddr::new(ip, port);
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+
+    eprintln!("[nearby] connecting SoftAP TCP to {addr}...");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Timed out connecting to hotspot gateway {addr}: {last_err}"
+            ));
+        }
+        match tokio::time::timeout(remaining.min(Duration::from_secs(3)), TcpStream::connect(addr))
+            .await
+        {
+            Ok(Ok(stream)) => {
+                eprintln!("[nearby] SoftAP TCP connected to {addr}");
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                last_err = e.to_string();
+            }
+            Err(_) => {
+                last_err = "attempt timed out".to_string();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn reply_signal_msg(app: &AppHandle, msg: &SignalMessage) -> Result<(), String> {
+    let payload = serde_json::to_string(msg)
+        .map_err(|e| format!("Failed to serialize BLE response: {e}"))?;
+    app.ble()
+        .reply_signal(ReplySignalRequest { payload })
+        .await
+        .map_err(|e| format!("Failed to reply over BLE: {e}"))
+}
+
+async fn reply_decision_error(app: &AppHandle, request_id: &str, reason: &str) {
+    let decision = SignalMessage::TransferDecision {
+        request_id: request_id.to_string(),
+        accepted: false,
+        receiver_os: local_os_name().to_string(),
+        x25519_pubkey: None,
+        hotspot_host: None,
+        hotspot_enc: None,
+        reason: Some(reason.to_string()),
+    };
+    let _ = reply_signal_msg(app, &decision).await;
 }
 
 async fn disconnect_ble_best_effort(app: &AppHandle, ble_address: &str) {
@@ -1389,12 +1833,11 @@ fn estimate_folder_size(root: &std::path::Path, max_entries: usize) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Crypto: Ephemeral X25519 + HKDF-SHA256
+// Crypto: Ephemeral X25519 + HKDF-SHA256 + AES-256-GCM for SoftAP credentials
 // ---------------------------------------------------------------------------
 
 struct DerivedSecrets {
     one_time_password: String,
-    #[allow(dead_code)] // Reserved for Phase 4 SoftAP credential encryption
     hotspot_key: [u8; 32],
 }
 
@@ -1460,163 +1903,58 @@ fn derive_session_secrets(
     derived.ok_or_else(|| "HKDF key expansion failed".to_string())
 }
 
-// ---------------------------------------------------------------------------
-// Local LAN enumeration & fast concurrent TCP connect (Zero mDNS)
-// ---------------------------------------------------------------------------
+fn encrypt_hotspot_credentials(
+    key_bytes: &[u8; 32],
+    creds: &HotspotCredentials,
+) -> Result<String, String> {
+    let plaintext = serde_json::to_vec(creds)
+        .map_err(|e| format!("Failed to serialize hotspot credentials: {e}"))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
+    let key = LessSafeKey::new(unbound);
 
-fn is_virtual_interface_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const NON_LAN_PREFIXES: &[&str] = &[
-        "lo",
-        "docker",
-        "br-",
-        "veth",
-        "virbr",
-        "vmnet",
-        "vbox",
-        "utun",
-        "tun",
-        "tap",
-        "wg",
-        "tailscale",
-        "zt",
-        "wsl",
-        "hyper-v",
-        "vethernet",
-        // Android cellular / virtual interfaces (keep hotspot interfaces like swlan0 / ap0 / wlan1 at top priority)
-        "rmnet",
-        "r_rmnet",
-        "v4-rmnet",
-        "ccmni",
-        "pdp",
-        "clat",
-        "dummy",
-        "p2p",
-    ];
-    NON_LAN_PREFIXES.iter().any(|p| lower.starts_with(p))
+    let rng = ring_rand::SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    ring_rand::SecureRandom::fill(&rng, &mut nonce_bytes)
+        .map_err(|_| "Failed to generate AES-GCM nonce".to_string())?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let mut in_out = plaintext;
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| "Failed to encrypt hotspot credentials".to_string())?;
+
+    let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&in_out);
+    Ok(BASE64.encode(combined))
 }
 
-fn is_private_v4(ip: Ipv4Addr) -> bool {
-    ip.is_private()
-}
-
-fn is_usable_lan_ip(ip: IpAddr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
+fn decrypt_hotspot_credentials(
+    key_bytes: &[u8; 32],
+    encoded: &str,
+) -> Result<HotspotCredentials, String> {
+    let combined = BASE64
+        .decode(encoded.trim())
+        .map_err(|e| format!("Invalid encrypted hotspot base64: {e}"))?;
+    if combined.len() <= NONCE_LEN + aead::AES_256_GCM.tag_len() {
+        return Err("Encrypted hotspot payload is too short".to_string());
     }
-    match ip {
-        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
-        IpAddr::V6(v6) => {
-            // Skip bare fe80:: link-local IPv6 (requires interface scope ID to connect reliably).
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xffc0) != 0xfe80
-        }
-    }
-}
+    let (nonce_slice, cipher_slice) = combined.split_at(NONCE_LEN);
+    let nonce_arr: [u8; NONCE_LEN] = nonce_slice
+        .try_into()
+        .map_err(|_| "Invalid nonce length".to_string())?;
 
-fn collect_local_lan_ips() -> Vec<IpAddr> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return Vec::new();
-    };
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
+    let key = LessSafeKey::new(unbound);
 
-    let mut scored: Vec<(u8, IpAddr)> = Vec::new();
-    for iface in ifaces {
-        let ip = iface.ip();
-        if !is_usable_lan_ip(ip) {
-            continue;
-        }
-        let is_virtual = is_virtual_interface_name(&iface.name);
-        let rank = match (is_virtual, ip) {
-            (false, IpAddr::V4(v4)) if is_private_v4(v4) => 0,
-            (false, IpAddr::V4(_)) => 1,
-            (false, IpAddr::V6(_)) => 2,
-            (true, IpAddr::V4(v4)) if is_private_v4(v4) => 3,
-            (true, _) => 4,
-        };
-        scored.push((rank, ip));
-    }
+    let mut buf = cipher_slice.to_vec();
+    let plaintext = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf)
+        .map_err(|_| "Failed to decrypt hotspot credentials (key mismatch)".to_string())?;
 
-    scored.sort_by_key(|(rank, _)| *rank);
-
-    let mut unique = Vec::new();
-    for (_, ip) in scored {
-        if !unique.contains(&ip) {
-            unique.push(ip);
-        }
-    }
-    unique
-}
-
-fn prioritize_lan_addrs(peer_addrs: &[String], local_v4s: &[Ipv4Addr]) -> Vec<SocketAddr> {
-    let mut scored: Vec<(u8, SocketAddr)> = Vec::new();
-
-    for raw in peer_addrs {
-        let Ok(addr) = raw.parse::<SocketAddr>() else {
-            continue;
-        };
-        if !is_usable_lan_ip(addr.ip()) {
-            continue;
-        }
-        let tier = match addr.ip() {
-            IpAddr::V4(v4) => {
-                let oct = v4.octets();
-                if local_v4s
-                    .iter()
-                    .any(|l| l.octets()[0..3] == oct[0..3])
-                {
-                    0 // Same /24 subnet
-                } else if local_v4s
-                    .iter()
-                    .any(|l| l.octets()[0..2] == oct[0..2])
-                {
-                    1 // Same /16 prefix
-                } else if is_private_v4(v4) {
-                    2
-                } else {
-                    3
-                }
-            }
-            IpAddr::V6(_) => 4,
-        };
-        scored.push((tier, addr));
-    }
-
-    scored.sort_by_key(|(tier, _)| *tier);
-    scored.into_iter().map(|(_, addr)| addr).collect()
-}
-
-async fn connect_lan_fast(candidates: Vec<SocketAddr>, timeout_ms: u64) -> Option<TcpStream> {
-    if candidates.is_empty() {
-        return None;
-    }
-
-    let mut set = JoinSet::new();
-    for addr in candidates {
-        set.spawn(async move {
-            let res = TcpStream::connect(addr).await;
-            (addr, res)
-        });
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok((_addr, Ok(stream))))) => {
-                // First connected stream wins; dropping `set` aborts the rest.
-                return Some(stream);
-            }
-            Ok(Some(Ok((addr, Err(e))))) => {
-                eprintln!("[nearby] TCP connect to {addr} failed: {e}");
-                continue;
-            }
-            Ok(Some(_)) => continue,
-            Ok(None) | Err(_) => return None,
-        }
-    }
+    serde_json::from_slice::<HotspotCredentials>(plaintext)
+        .map_err(|e| format!("Invalid decrypted hotspot JSON: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1647,10 +1985,7 @@ fn default_device_name() -> String {
     {
         std::env::var("HOSTNAME")
             .or_else(|_| std::env::var("COMPUTERNAME"))
-            .or_else(|_| {
-                std::fs::read_to_string("/etc/hostname")
-                    .map(|s| s.trim().to_string())
-            })
+            .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Flying Desktop".to_string())
@@ -1679,7 +2014,10 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
         };
     };
 
-    let device_id = match store.get(KEY_DEVICE_ID).and_then(|v| v.as_str().map(str::to_string)) {
+    let device_id = match store
+        .get(KEY_DEVICE_ID)
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
         Some(id) if id.len() == 8 => id,
         _ => {
             let fresh = generate_random_device_id();
@@ -1688,7 +2026,10 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
         }
     };
 
-    let device_name = match store.get(KEY_DEVICE_NAME).and_then(|v| v.as_str().map(str::to_string)) {
+    let device_name = match store
+        .get(KEY_DEVICE_NAME)
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
         Some(name) if !name.trim().is_empty() => name,
         _ => {
             let fresh = default_device_name();
@@ -1737,7 +2078,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x25519_hkdf_derives_identical_secrets() {
+    fn x25519_hkdf_and_hotspot_aes_gcm_roundtrip() {
         let (alice_priv, alice_pub) = generate_x25519_keypair().unwrap();
         let (bob_priv, bob_pub) = generate_x25519_keypair().unwrap();
 
@@ -1748,20 +2089,15 @@ mod tests {
         assert_eq!(alice.one_time_password.len(), 64);
         assert_eq!(alice.one_time_password, bob.one_time_password);
         assert_eq!(alice.hotspot_key, bob.hotspot_key);
-    }
 
-    #[test]
-    fn prioritize_same_subnet_first() {
-        let locals = vec![Ipv4Addr::new(192, 168, 50, 10)];
-        let peer_addrs = vec![
-            "172.17.0.1:50000".to_string(),
-            "192.168.1.5:50000".to_string(),
-            "192.168.50.22:50000".to_string(),
-        ];
-        let ordered = prioritize_lan_addrs(&peer_addrs, &locals);
-        assert_eq!(ordered[0].to_string(), "192.168.50.22:50000");
-        assert_eq!(ordered[1].to_string(), "192.168.1.5:50000");
-        assert_eq!(ordered[2].to_string(), "172.17.0.1:50000");
+        let creds = HotspotCredentials {
+            ssid: "Flying-A1B2C3".into(),
+            password: "SecretPass99".into(),
+            port: 54321,
+        };
+        let enc = encrypt_hotspot_credentials(&alice.hotspot_key, &creds).unwrap();
+        let dec = decrypt_hotspot_credentials(&bob.hotspot_key, &enc).unwrap();
+        assert_eq!(dec, creds);
     }
 
     #[test]
@@ -1775,11 +2111,10 @@ mod tests {
             total_size: 4096,
             is_folder: false,
             x25519_pubkey: "AAAA".into(),
-            has_lan_ip: true,
         };
         let json = serde_json::to_string(&offer).unwrap();
         assert!(json.contains("\"type\":\"TransferOffer\""));
-        assert!(json.contains("\"fileName\":\"photo.jpg\""));
+        assert!(!json.contains("lanIp"));
         let decoded: SignalMessage = serde_json::from_str(&json).unwrap();
         match decoded {
             SignalMessage::TransferOffer { file_name, .. } => assert_eq!(file_name, "photo.jpg"),

@@ -58,7 +58,7 @@ function basenameFromPath(filePath: string): string {
 function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   const labels: Record<NearbyTransfer["status"], string> = {
     waiting: "Waiting for confirmation…",
-    connecting: "Connecting over LAN…",
+    connecting: transfer.message || "Connecting via hotspot…",
     transferring: "Transferring…",
     completed: "Transfer complete",
     rejected: "Transfer declined",
@@ -66,11 +66,7 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   };
 
   const channelLabel =
-    transfer.channel === "lan"
-      ? "LAN Direct"
-      : transfer.channel === "hotspot"
-        ? "Hotspot Direct"
-        : null;
+    transfer.channel === "hotspot" ? "Hotspot Direct" : null;
 
   return (
     <Stack spacing={0.5} role="status">

@@ -95,3 +95,24 @@ pub struct ReplySignalRequest {
 pub struct IncomingSignalEvent {
     pub payload: String,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotspotCredentialsDto {
+    pub ssid: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinHotspotRequest {
+    pub ssid: String,
+    pub password: String,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinHotspotResponse {
+    pub gateway_ip: String,
+}
