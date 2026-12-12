@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 pub const EVENT_PEER_DISCOVERED: &str = "ble://peer-discovered";
 pub const EVENT_SIGNAL_RECEIVED: &str = "ble://signal-received";
-pub const EVENT_INCOMING_DECISION: &str = "ble://incoming-transfer-decision";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,10 +56,6 @@ pub struct BlePeer {
 pub struct PermissionStatus {
     pub granted: bool,
     pub bluetooth_enabled: bool,
-    #[serde(default)]
-    pub notifications_granted: bool,
-    #[serde(default)]
-    pub overlay_granted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -120,35 +115,4 @@ pub struct JoinHotspotRequest {
 #[serde(rename_all = "camelCase")]
 pub struct JoinHotspotResponse {
     pub gateway_ip: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShowIncomingPromptRequest {
-    pub request_id: String,
-    pub sender_name: String,
-    pub sender_os: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub is_folder: bool,
-    pub timeout_ms: u64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShowIncomingPromptResponse {
-    pub shown: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DismissIncomingPromptRequest {
-    pub request_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomingTransferDecisionEvent {
-    pub request_id: String,
-    pub accepted: bool,
 }

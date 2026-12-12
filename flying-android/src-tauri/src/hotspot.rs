@@ -107,7 +107,7 @@ impl Drop for HotspotSession {
 // ===========================================================================
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{generate_hotspot_credentials, HostedHotspotInfo, JoinedHotspotInfo};
+    use super::{HostedHotspotInfo, JoinedHotspotInfo, generate_hotspot_credentials};
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
     use tauri::AppHandle;
@@ -203,7 +203,9 @@ mod platform {
                 return Err("Temporary Wi-Fi connection failed to activate".to_string());
             }
             if Instant::now() >= deadline {
-                return Err("Timed out waiting for temporary Wi-Fi connection to activate".to_string());
+                return Err(
+                    "Timed out waiting for temporary Wi-Fi connection to activate".to_string(),
+                );
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -235,7 +237,9 @@ mod platform {
                 }
             }
             if Instant::now() >= deadline {
-                return Err("Timed out waiting for hotspot gateway IP from NetworkManager".to_string());
+                return Err(
+                    "Timed out waiting for hotspot gateway IP from NetworkManager".to_string(),
+                );
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -294,7 +298,10 @@ mod platform {
             .map_err(|e| format!("Failed to create NetworkManager proxy: {e}"))?;
         let specific_obj = ObjectPath::try_from("/").unwrap();
 
-        eprintln!("[hotspot-linux] starting volatile SoftAP ssid={ssid} on {}", device_path.as_str());
+        eprintln!(
+            "[hotspot-linux] starting volatile SoftAP ssid={ssid} on {}",
+            device_path.as_str()
+        );
         let (_conn_path, active_path, _result): (
             OwnedObjectPath,
             OwnedObjectPath,
@@ -387,7 +394,11 @@ mod platform {
             eprintln!("[hotspot-linux] attempting to join ssid={ssid} via NetworkManager D-Bus...");
 
             match nm
-                .call::<_, _, (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedValue>)>(
+                .call::<_, _, (
+                    OwnedObjectPath,
+                    OwnedObjectPath,
+                    HashMap<String, OwnedValue>,
+                )>(
                     "AddAndActivateConnection2",
                     &(settings, device_path.as_ref(), specific_obj, options),
                 )
@@ -403,9 +414,16 @@ mod platform {
                     };
 
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    match wait_active_connection(&conn, &active_path, remaining.min(Duration::from_secs(15))).await {
+                    match wait_active_connection(
+                        &conn,
+                        &active_path,
+                        remaining.min(Duration::from_secs(15)),
+                    )
+                    .await
+                    {
                         Ok(()) => {
-                            let gw = read_gateway_ip(&conn, &active_path, Duration::from_secs(10)).await?;
+                            let gw = read_gateway_ip(&conn, &active_path, Duration::from_secs(10))
+                                .await?;
                             eprintln!("[hotspot-linux] joined ssid={ssid}, gateway_ip={gw}");
                             return Ok((JoinedHotspotInfo { gateway_ip: gw }, session));
                         }
@@ -510,11 +528,7 @@ mod platform {
     pub(super) async fn start_host(
         app: &AppHandle,
     ) -> Result<(HostedHotspotInfo, PlatformSession), String> {
-        let creds = app
-            .ble()
-            .start_hotspot()
-            .await
-            .map_err(|e| e.to_string())?;
+        let creds = app.ble().start_hotspot().await.map_err(|e| e.to_string())?;
         Ok((
             HostedHotspotInfo {
                 ssid: creds.ssid,
@@ -580,7 +594,7 @@ mod platform {
 // ===========================================================================
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{generate_hotspot_credentials, HostedHotspotInfo, JoinedHotspotInfo};
+    use super::{HostedHotspotInfo, JoinedHotspotInfo, generate_hotspot_credentials};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use tauri::AppHandle;
@@ -839,13 +853,31 @@ mod tests {
 
     #[test]
     fn host_priority_matches_platform_matrix() {
-        assert_eq!(should_host_hotspot("windows", "android", false).unwrap(), true);
-        assert_eq!(should_host_hotspot("android", "windows", true).unwrap(), false);
-        assert_eq!(should_host_hotspot("android", "linux", false).unwrap(), true);
-        assert_eq!(should_host_hotspot("linux", "android", true).unwrap(), false);
+        assert_eq!(
+            should_host_hotspot("windows", "android", false).unwrap(),
+            true
+        );
+        assert_eq!(
+            should_host_hotspot("android", "windows", true).unwrap(),
+            false
+        );
+        assert_eq!(
+            should_host_hotspot("android", "linux", false).unwrap(),
+            true
+        );
+        assert_eq!(
+            should_host_hotspot("linux", "android", true).unwrap(),
+            false
+        );
         assert_eq!(should_host_hotspot("linux", "macos", false).unwrap(), true);
-        assert_eq!(should_host_hotspot("android", "android", true).unwrap(), true);
-        assert_eq!(should_host_hotspot("android", "android", false).unwrap(), false);
+        assert_eq!(
+            should_host_hotspot("android", "android", true).unwrap(),
+            true
+        );
+        assert_eq!(
+            should_host_hotspot("android", "android", false).unwrap(),
+            false
+        );
         assert!(should_host_hotspot("macos", "ios", true).is_err());
     }
 }

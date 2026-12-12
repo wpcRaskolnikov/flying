@@ -61,19 +61,6 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
         Ok(())
     });
 
-    let app_decision = app.clone();
-    let decision_channel = Channel::new(move |body| {
-        if let InvokeResponseBody::Json(json) = body {
-            match serde_json::from_str::<IncomingTransferDecisionEvent>(&json) {
-                Ok(evt) => {
-                    let _ = app_decision.emit(EVENT_INCOMING_DECISION, evt);
-                }
-                Err(e) => warn!("Failed to parse incoming-transfer-decision payload: {e}"),
-            }
-        }
-        Ok(())
-    });
-
     let _: serde_json::Value = handle.run_mobile_plugin(
         "registerListener",
         RegisterListenerArgs {
@@ -87,14 +74,6 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
         RegisterListenerArgs {
             event: "signal-received",
             handler: signal_channel,
-        },
-    )?;
-
-    let _: serde_json::Value = handle.run_mobile_plugin(
-        "registerListener",
-        RegisterListenerArgs {
-            event: "incoming-transfer-decision",
-            handler: decision_channel,
         },
     )?;
 
@@ -184,40 +163,6 @@ impl<R: Runtime> Ble<R> {
         let _: serde_json::Value = self
             .0
             .run_mobile_plugin_async("stopHotspot", EmptyArgs {})
-            .await?;
-        Ok(())
-    }
-
-    pub async fn show_incoming_prompt(
-        &self,
-        req: ShowIncomingPromptRequest,
-    ) -> Result<ShowIncomingPromptResponse> {
-        self.0
-            .run_mobile_plugin_async("showIncomingPrompt", req)
-            .await
-            .map_err(Into::into)
-    }
-
-    pub async fn dismiss_incoming_prompt(&self, req: DismissIncomingPromptRequest) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("dismissIncomingPrompt", req)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn open_notification_settings(&self) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("openNotificationSettings", EmptyArgs {})
-            .await?;
-        Ok(())
-    }
-
-    pub async fn open_overlay_settings(&self) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("openOverlaySettings", EmptyArgs {})
             .await?;
         Ok(())
     }

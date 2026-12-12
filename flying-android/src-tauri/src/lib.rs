@@ -28,7 +28,9 @@ pub struct CollabServerState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default().plugin(tauri_plugin_os::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_os::init());
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_process::init())
@@ -40,6 +42,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_android_fs::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_ble::init())
         .setup(|app| {
             nearby::setup(app.handle());
@@ -65,10 +68,6 @@ pub fn run() {
             nearby::nearby_stop,
             nearby::nearby_update_config,
             nearby::nearby_send_to_peer,
-            nearby::nearby_request_notifications,
-            nearby::nearby_open_notification_settings,
-            nearby::nearby_open_overlay_settings,
-            nearby::respond_incoming_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

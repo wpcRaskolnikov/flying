@@ -1,36 +1,34 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ring::aead::{self, AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::{agreement, hkdf, rand as ring_rand};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use tauri_plugin_ble::{
-    BleExt, BlePeer, DeviceKind, DisconnectPeerRequest, IncomingSignalEvent, LocalDeviceInfo,
-    ReplySignalRequest, SendSignalRequest, EVENT_PEER_DISCOVERED, EVENT_SIGNAL_RECEIVED,
+    BleExt, BlePeer, DeviceKind, DisconnectPeerRequest, EVENT_PEER_DISCOVERED,
+    EVENT_SIGNAL_RECEIVED, IncomingSignalEvent, LocalDeviceInfo, ReplySignalRequest,
+    SendSignalRequest,
 };
+use tauri_plugin_notification::{Action, ActionType, NotificationExt};
 use tauri_plugin_store::StoreExt;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::hotspot::{should_host_hotspot, HotspotSession};
+use crate::hotspot::{HotspotSession, should_host_hotspot};
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
 #[cfg(target_os = "android")]
-use tauri_plugin_ble::{
-    DismissIncomingPromptRequest, IncomingTransferDecisionEvent, ShowIncomingPromptRequest,
-    EVENT_INCOMING_DECISION,
-};
-#[cfg(not(target_os = "android"))]
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::{Channel, Importance, PermissionState, Visibility};
 
 const SETTINGS_STORE_FILE: &str = "settings.json";
 const KEY_DEVICE_ID: &str = "nearby_device_id";
@@ -45,10 +43,14 @@ const HOTSPOT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
-#[cfg(target_os = "android")]
-pub const EVENT_INCOMING_REQUEST: &str = "incoming-transfer-request";
 pub const EVENT_SEND_STATUS: &str = "nearby-send-status";
 pub const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
+
+const INCOMING_ACTION_TYPE_ID: &str = "flying-incoming-transfer";
+const ACTION_ACCEPT: &str = "accept";
+const ACTION_DECLINE: &str = "decline";
+const INCOMING_CHANNEL_ID: &str = "flying_nearby_incoming";
+static NEXT_NOTIFICATION_ID: AtomicI32 = AtomicI32::new(1000);
 
 // ---------------------------------------------------------------------------
 // Wire signaling protocol over BLE GATT (pure BLE -> SoftAP direct transfer)
@@ -132,23 +134,8 @@ pub struct NearbyServiceState {
     pub device_name: String,
     pub bluetooth_enabled: bool,
     pub permissions_granted: bool,
-    pub notifications_granted: bool,
-    pub overlay_granted: bool,
     pub peers: Vec<NearbyPeerDto>,
     pub error: Option<String>,
-}
-
-#[cfg(target_os = "android")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomingTransferRequest {
-    pub request_id: String,
-    pub sender_device_id: String,
-    pub sender_name: String,
-    pub sender_os: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub is_folder: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,6 +185,8 @@ pub struct NearbyState {
     lifecycle_lock: AsyncMutex<()>,
     peers: StdMutex<HashMap<String, TrackedPeer>>,
     pending_incoming: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Maps active notification IDs to their `request_id` so notification actions always resolve.
+    pending_notification_ids: StdMutex<HashMap<i32, String>>,
     /// Receivers waiting for a Sender-hosted `HotspotReady { request_id, hotspot_enc }` message.
     pending_hotspot_ready: StdMutex<HashMap<String, oneshot::Sender<String>>>,
 }
@@ -212,6 +201,7 @@ impl NearbyState {
             lifecycle_lock: AsyncMutex::new(()),
             peers: StdMutex::new(HashMap::new()),
             pending_incoming: StdMutex::new(HashMap::new()),
+            pending_notification_ids: StdMutex::new(HashMap::new()),
             pending_hotspot_ready: StdMutex::new(HashMap::new()),
         }
     }
@@ -253,7 +243,11 @@ fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: Ble
     let same_addr_key = map
         .iter()
         .find(|(k, v)| {
-            **k != target_key && v.peer.ble_address.trim().eq_ignore_ascii_case(&incoming_addr)
+            **k != target_key
+                && v.peer
+                    .ble_address
+                    .trim()
+                    .eq_ignore_ascii_case(&incoming_addr)
         })
         .map(|(k, _)| k.clone());
 
@@ -343,25 +337,91 @@ pub fn setup(app: &AppHandle) {
         });
     });
 
-    // 2b. On Android, listen for decisions from the native AlertDialog / Heads-up Notification
+    // 2b. Register unified cross-platform interactive notification channel, action buttons & handler
     #[cfg(target_os = "android")]
     {
-        let state_decision = state.clone();
-        app.listen(EVENT_INCOMING_DECISION, move |event| {
-            let Ok(decision) =
-                serde_json::from_str::<IncomingTransferDecisionEvent>(event.payload())
-            else {
-                return;
-            };
-            if let Some(tx) = state_decision
+        let channel = Channel::builder(INCOMING_CHANNEL_ID, "Nearby Incoming Transfers")
+            .description("Incoming Nearby file transfer confirmations")
+            .importance(Importance::High)
+            .vibration(true)
+            .visibility(Visibility::Public)
+            .build();
+        if let Err(e) = app.notification().create_channel(channel) {
+            warn!("Failed to create Android notification channel: {e}");
+        }
+    }
+
+    let action_type = ActionType::builder(INCOMING_ACTION_TYPE_ID)
+        .actions(vec![
+            Action::builder(ACTION_ACCEPT, "Accept")
+                .foreground(true)
+                .build(),
+            Action::builder(ACTION_DECLINE, "Decline")
+                .destructive(true)
+                .build(),
+        ])
+        .build();
+    if let Err(e) = app.notification().register_action_types(vec![action_type]) {
+        warn!("Failed to register notification action types: {e}");
+    }
+
+    let state_action = state.clone();
+    let app_action = app.clone();
+    if let Err(e) = app.notification().on_action(move |performed| {
+        let action_id = performed.action_id();
+        let accepted = if action_id.eq_ignore_ascii_case(ACTION_ACCEPT) {
+            true
+        } else if action_id.eq_ignore_ascii_case(ACTION_DECLINE) {
+            false
+        } else {
+            return;
+        };
+
+        let notif_id = performed.notification().map(|n| n.id());
+        let request_id = performed
+            .notification()
+            .and_then(|n| n.extra().get("requestId"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                notif_id.and_then(|id| {
+                    state_action
+                        .pending_notification_ids
+                        .lock()
+                        .unwrap()
+                        .remove(&id)
+                })
+            })
+            .or_else(|| {
+                let pending = state_action.pending_incoming.lock().unwrap();
+                if pending.len() == 1 {
+                    pending.keys().next().cloned()
+                } else {
+                    None
+                }
+            });
+
+        if let Some(id) = notif_id {
+            state_action
+                .pending_notification_ids
+                .lock()
+                .unwrap()
+                .remove(&id);
+            let _ = app_action.notification().remove_active(vec![id]);
+        }
+
+        if let Some(req_id) = request_id {
+            if let Some(tx) = state_action
                 .pending_incoming
                 .lock()
                 .unwrap()
-                .remove(&decision.request_id)
+                .remove(&req_id)
             {
-                let _ = tx.send(decision.accepted);
+                let _ = tx.send(accepted);
             }
-        });
+        }
+    }) {
+        warn!("Failed to register notification action handler: {e}");
     }
 
     // 3. Background peer TTL expiration sweep
@@ -395,10 +455,7 @@ pub fn setup(app: &AppHandle) {
         }
         match app_auto.ble().check_permissions().await {
             Ok(perm) if perm.granted && perm.bluetooth_enabled => {
-                #[cfg(target_os = "android")]
-                if !perm.notifications_granted {
-                    let _ = app_auto.ble().request_permissions().await;
-                }
+                ensure_notification_permission_async(&app_auto).await;
                 if let Err(e) = start_ble_internal(&app_auto, &state_auto, false).await {
                     warn!("Nearby BLE auto-start failed: {e}");
                 }
@@ -440,6 +497,7 @@ pub async fn nearby_start(
     save_bool_setting(&app, KEY_NEARBY_ENABLED, true);
 
     start_ble_internal(&app, state.inner(), true).await?;
+    ensure_notification_permission_async(&app).await;
     build_service_state(&app, state.inner()).await
 }
 
@@ -501,69 +559,6 @@ pub async fn nearby_update_config(
     }
 
     build_service_state(&app, state.inner()).await
-}
-
-#[tauri::command]
-pub async fn nearby_request_notifications(
-    app: AppHandle,
-    state: State<'_, Arc<NearbyState>>,
-) -> Result<NearbyServiceState, String> {
-    #[cfg(target_os = "android")]
-    {
-        match app.ble().request_permissions().await {
-            Ok(perm) if !perm.notifications_granted => {
-                let _ = app.ble().open_notification_settings().await;
-            }
-            Err(_) => {
-                let _ = app.ble().open_notification_settings().await;
-            }
-            Ok(_) => {}
-        }
-    }
-    build_service_state(&app, state.inner()).await
-}
-
-#[tauri::command]
-pub async fn nearby_open_notification_settings(app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        app.ble()
-            .open_notification_settings()
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        app.ble()
-            .open_overlay_settings()
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn respond_incoming_transfer(
-    state: State<'_, Arc<NearbyState>>,
-    request_id: String,
-    accept: bool,
-) -> Result<(), String> {
-    let tx = state.pending_incoming.lock().unwrap().remove(&request_id);
-    if let Some(sender) = tx {
-        let _ = sender.send(accept);
-        Ok(())
-    } else {
-        Err("Transfer request has expired or was already handled".to_string())
-    }
 }
 
 #[tauri::command]
@@ -697,8 +692,6 @@ async fn build_service_state(
         device_name,
         bluetooth_enabled: perm.bluetooth_enabled,
         permissions_granted: perm.granted,
-        notifications_granted: perm.notifications_granted,
-        overlay_granted: perm.overlay_granted,
         peers,
         error,
     })
@@ -742,6 +735,7 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             is_folder,
             x25519_pubkey,
         } => {
+            let _ = &sender_device_id;
             let (tx, rx) = oneshot::channel::<bool>();
             state
                 .pending_incoming
@@ -749,84 +743,42 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 .unwrap()
                 .insert(request_id.clone(), tx);
 
-            #[cfg(not(target_os = "android"))]
-            {
-                let _ = &sender_device_id;
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window
-                        .request_user_attention(Some(tauri::UserAttentionType::Informational));
-                }
-                let kind_label = if is_folder { "folder" } else { "file" };
-                let size_str = format_human_bytes(total_size);
-                let os_suffix = if sender_os.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({sender_os})")
-                };
-                let size_suffix = if size_str.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({size_str})")
-                };
-                let message = format!(
-                    "{sender_name}{os_suffix} wants to send {kind_label}:\n\n{file_name}{size_suffix}"
-                );
-                let state_dialog = state.clone();
-                let req_id_dialog = request_id.clone();
-                app.dialog()
-                    .message(message)
-                    .title("Incoming Nearby Transfer")
-                    .kind(MessageDialogKind::Info)
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Accept".to_string(),
-                        "Decline".to_string(),
-                    ))
-                    .show(move |accepted| {
-                        if let Some(tx) = state_dialog
-                            .pending_incoming
-                            .lock()
-                            .unwrap()
-                            .remove(&req_id_dialog)
-                        {
-                            let _ = tx.send(accepted);
-                        }
-                    });
-            }
+            let notif_id = NEXT_NOTIFICATION_ID.fetch_add(1, Ordering::Relaxed);
+            state
+                .pending_notification_ids
+                .lock()
+                .unwrap()
+                .insert(notif_id, request_id.clone());
 
-            #[cfg(target_os = "android")]
-            {
-                let shown = match app
-                    .ble()
-                    .show_incoming_prompt(ShowIncomingPromptRequest {
-                        request_id: request_id.clone(),
-                        sender_name: sender_name.clone(),
-                        sender_os: sender_os.clone(),
-                        file_name: file_name.clone(),
-                        total_size,
-                        is_folder,
-                        timeout_ms: INCOMING_CONFIRM_TIMEOUT.as_millis() as u64,
-                    })
-                    .await
-                {
-                    Ok(res) => res.shown,
-                    Err(e) => {
-                        warn!("Failed to display native Android incoming prompt: {e}");
-                        false
-                    }
-                };
+            let kind_label = if is_folder { "folder" } else { "file" };
+            let size_str = format_human_bytes(total_size);
+            let os_suffix = if sender_os.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({sender_os})")
+            };
+            let size_suffix = if size_str.is_empty() {
+                String::new()
+            } else {
+                format!(" ({size_str})")
+            };
+            let body = format!(
+                "{sender_name}{os_suffix} wants to send {kind_label}: {file_name}{size_suffix}"
+            );
 
-                if !shown {
-                    let req_event = IncomingTransferRequest {
-                        request_id: request_id.clone(),
-                        sender_device_id,
-                        sender_name: sender_name.clone(),
-                        sender_os: sender_os.clone(),
-                        file_name: file_name.clone(),
-                        total_size,
-                        is_folder,
-                    };
-                    let _ = app.emit(EVENT_INCOMING_REQUEST, req_event);
-                }
+            let builder = app
+                .notification()
+                .builder()
+                .id(notif_id)
+                .channel_id(INCOMING_CHANNEL_ID)
+                .title("Incoming Nearby Transfer")
+                .body(&body)
+                .large_body(&body)
+                .action_type_id(INCOMING_ACTION_TYPE_ID)
+                .extra("requestId", &request_id)
+                .auto_cancel();
+            if let Err(e) = builder.show() {
+                warn!("Failed to show incoming transfer notification: {e}");
             }
 
             let accepted = match tokio::time::timeout(INCOMING_CONFIRM_TIMEOUT, rx).await {
@@ -838,15 +790,12 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                 }
             };
 
-            #[cfg(target_os = "android")]
-            {
-                let _ = app
-                    .ble()
-                    .dismiss_incoming_prompt(DismissIncomingPromptRequest {
-                        request_id: request_id.clone(),
-                    })
-                    .await;
-            }
+            state
+                .pending_notification_ids
+                .lock()
+                .unwrap()
+                .remove(&notif_id);
+            let _ = app.notification().remove_active(vec![notif_id]);
 
             if !accepted {
                 reply_decision_error(&app, &request_id, "Declined by receiver").await;
@@ -1103,7 +1052,11 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                     reason: None,
                 };
                 if let Err(e) = reply_signal_msg(&app, &decision).await {
-                    state.pending_hotspot_ready.lock().unwrap().remove(&request_id);
+                    state
+                        .pending_hotspot_ready
+                        .lock()
+                        .unwrap()
+                        .remove(&request_id);
                     emit_receive_status(
                         &app,
                         &request_id,
@@ -1128,24 +1081,29 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                     Some("Waiting for sender's temporary hotspot…".to_string()),
                 );
 
-                let hotspot_enc =
-                    match tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, ready_rx).await {
-                        Ok(Ok(enc)) => enc,
-                        _ => {
-                            state.pending_hotspot_ready.lock().unwrap().remove(&request_id);
-                            emit_receive_status(
-                                &app,
-                                &request_id,
-                                &sender_name,
-                                &file_name,
-                                "error",
-                                None,
-                                Some("hotspot".to_string()),
-                                Some("Timed out waiting for sender hotspot credentials".to_string()),
-                            );
-                            return;
-                        }
-                    };
+                let hotspot_enc = match tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, ready_rx)
+                    .await
+                {
+                    Ok(Ok(enc)) => enc,
+                    _ => {
+                        state
+                            .pending_hotspot_ready
+                            .lock()
+                            .unwrap()
+                            .remove(&request_id);
+                        emit_receive_status(
+                            &app,
+                            &request_id,
+                            &sender_name,
+                            &file_name,
+                            "error",
+                            None,
+                            Some("hotspot".to_string()),
+                            Some("Timed out waiting for sender hotspot credentials".to_string()),
+                        );
+                        return;
+                    }
+                };
 
                 let creds = match decrypt_hotspot_credentials(&secrets.hotspot_key, &hotspot_enc) {
                     Ok(c) => c,
@@ -1193,8 +1151,12 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
                         }
                     };
 
-                match connect_gateway_tcp(&joined.gateway_ip, creds.port, HOTSPOT_TCP_CONNECT_TIMEOUT)
-                    .await
+                match connect_gateway_tcp(
+                    &joined.gateway_ip,
+                    creds.port,
+                    HOTSPOT_TCP_CONNECT_TIMEOUT,
+                )
+                .await
                 {
                     Ok(s) => (s, session),
                     Err(e) => {
@@ -1321,28 +1283,12 @@ async fn run_outbound_transfer(
     let device_id = peer.device_id.clone();
     let ble_address = peer.ble_address.clone();
 
-    emit_send_status(
-        &app,
-        &device_id,
-        &request_id,
-        "waiting",
-        None,
-        None,
-        None,
-    );
+    emit_send_status(&app, &device_id, &request_id, "waiting", None, None, None);
 
     let (priv_key, pub_b64) = match generate_x25519_keypair() {
         Ok(pair) => pair,
         Err(e) => {
-            emit_send_status(
-                &app,
-                &device_id,
-                &request_id,
-                "error",
-                None,
-                None,
-                Some(e),
-            );
+            emit_send_status(&app, &device_id, &request_id, "error", None, None, Some(e));
             return;
         }
     };
@@ -1492,15 +1438,7 @@ async fn run_outbound_transfer(
         Ok(s) => s,
         Err(e) => {
             disconnect_ble_best_effort(&app, &ble_address).await;
-            emit_send_status(
-                &app,
-                &device_id,
-                &request_id,
-                "error",
-                None,
-                None,
-                Some(e),
-            );
+            emit_send_status(&app, &device_id, &request_id, "error", None, None, Some(e));
             return;
         }
     };
@@ -1512,15 +1450,7 @@ async fn run_outbound_transfer(
             Ok(h) => h,
             Err(e) => {
                 disconnect_ble_best_effort(&app, &ble_address).await;
-                emit_send_status(
-                    &app,
-                    &device_id,
-                    &request_id,
-                    "error",
-                    None,
-                    None,
-                    Some(e),
-                );
+                emit_send_status(&app, &device_id, &request_id, "error", None, None, Some(e));
                 return;
             }
         },
@@ -1657,7 +1587,9 @@ async fn run_outbound_transfer(
                 "error",
                 None,
                 Some("hotspot".to_string()),
-                Some(format!("Failed to deliver hotspot credentials over BLE: {e}")),
+                Some(format!(
+                    "Failed to deliver hotspot credentials over BLE: {e}"
+                )),
             );
             return;
         }
@@ -1747,22 +1679,22 @@ async fn run_outbound_transfer(
             Some(format!("Joining hotspot {}…", creds.ssid)),
         );
 
-        let (joined, session) =
-            match HotspotSession::join(&app, &creds.ssid, &creds.password).await {
-                Ok(res) => res,
-                Err(e) => {
-                    emit_send_status(
-                        &app,
-                        &device_id,
-                        &request_id,
-                        "error",
-                        None,
-                        Some("hotspot".to_string()),
-                        Some(e),
-                    );
-                    return;
-                }
-            };
+        let (joined, session) = match HotspotSession::join(&app, &creds.ssid, &creds.password).await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                emit_send_status(
+                    &app,
+                    &device_id,
+                    &request_id,
+                    "error",
+                    None,
+                    Some("hotspot".to_string()),
+                    Some(e),
+                );
+                return;
+            }
+        };
 
         match connect_gateway_tcp(&joined.gateway_ip, creds.port, HOTSPOT_TCP_CONNECT_TIMEOUT).await
         {
@@ -1888,8 +1820,11 @@ async fn connect_gateway_tcp(
                 "Timed out connecting to hotspot gateway {addr}: {last_err}"
             ));
         }
-        match tokio::time::timeout(remaining.min(Duration::from_secs(3)), TcpStream::connect(addr))
-            .await
+        match tokio::time::timeout(
+            remaining.min(Duration::from_secs(3)),
+            TcpStream::connect(addr),
+        )
+        .await
         {
             Ok(Ok(stream)) => {
                 eprintln!("[nearby] SoftAP TCP connected to {addr}");
@@ -1907,8 +1842,8 @@ async fn connect_gateway_tcp(
 }
 
 async fn reply_signal_msg(app: &AppHandle, msg: &SignalMessage) -> Result<(), String> {
-    let payload = serde_json::to_string(msg)
-        .map_err(|e| format!("Failed to serialize BLE response: {e}"))?;
+    let payload =
+        serde_json::to_string(msg).map_err(|e| format!("Failed to serialize BLE response: {e}"))?;
     app.ble()
         .reply_signal(ReplySignalRequest { payload })
         .await
@@ -1993,8 +1928,8 @@ async fn inspect_outbound_item(
     app: &AppHandle,
     file_uri: &str,
 ) -> Result<(String, u64, bool), String> {
-    let uri = FileUri::from_json_str(file_uri)
-        .map_err(|e| format!("Invalid Android file URI: {e}"))?;
+    let uri =
+        FileUri::from_json_str(file_uri).map_err(|e| format!("Invalid Android file URI: {e}"))?;
     let api = app.android_fs_async();
     let meta = api
         .get_metadata(&uri)
@@ -2178,7 +2113,11 @@ fn decrypt_hotspot_credentials(
 
     let mut buf = cipher_slice.to_vec();
     let plaintext = key
-        .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::empty(), &mut buf)
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::empty(),
+            &mut buf,
+        )
         .map_err(|_| "Failed to decrypt hotspot credentials (key mismatch)".to_string())?;
 
     serde_json::from_slice::<HotspotCredentials>(plaintext)
@@ -2297,7 +2236,21 @@ fn save_bool_setting(app: &AppHandle, key: &str, value: bool) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+async fn ensure_notification_permission_async(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    {
+        let app_clone = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if app_clone.notification().permission_state().ok() != Some(PermissionState::Granted) {
+                let _ = app_clone.notification().request_permission();
+            }
+        })
+        .await;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+}
+
 fn format_human_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();

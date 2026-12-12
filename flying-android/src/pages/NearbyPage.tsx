@@ -21,15 +21,12 @@ import {
   DevicesOther as DeviceIcon,
   FolderOpen as FolderIcon,
   InsertDriveFile as FileIcon,
-  Layers as OverlayIcon,
-  NotificationsNone as NotificationsIcon,
   Refresh as RefreshIcon,
   Smartphone as MobileIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { platform } from "@tauri-apps/plugin-os";
 import { useSnackbar } from "../hooks";
 import type {
   NearbyDeviceKind,
@@ -113,13 +110,6 @@ function NearbyPage() {
   const [starting, setStarting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [hoveredDeviceId, setHoveredDeviceId] = useState<string | null>(null);
-  const [isAndroid] = useState(() => {
-    try {
-      return platform() === "android";
-    } catch {
-      return false;
-    }
-  });
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
 
@@ -147,34 +137,6 @@ function NearbyPage() {
       setStarting(false);
     }
   }, [refreshState, showSnackbar]);
-
-  const handleRequestNotifications = useCallback(async () => {
-    try {
-      const state = await invoke<NearbyServiceState>(
-        "nearby_request_notifications",
-      );
-      setServiceState(state);
-      setPeers(state.peers);
-    } catch (error) {
-      showSnackbar(`Failed to open notification settings: ${error}`, "error");
-    }
-  }, [showSnackbar]);
-
-  const handleOpenNotificationSettings = useCallback(async () => {
-    try {
-      await invoke("nearby_open_notification_settings");
-    } catch (error) {
-      showSnackbar(`Failed to open notification settings: ${error}`, "error");
-    }
-  }, [showSnackbar]);
-
-  const handleOpenOverlaySettings = useCallback(async () => {
-    try {
-      await invoke("nearby_open_overlay_settings");
-    } catch (error) {
-      showSnackbar(`Failed to open overlay settings: ${error}`, "error");
-    }
-  }, [showSnackbar]);
 
   const sendToPeer = useCallback(
     async (deviceId: string, fileUri: string) => {
@@ -302,16 +264,8 @@ function NearbyPage() {
       // Ignore if webview API is unavailable
     }
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void refreshState();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
     return () => {
       active = false;
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -376,26 +330,6 @@ function NearbyPage() {
             size="small"
             variant={isRunning ? "filled" : "outlined"}
           />
-          {isAndroid && (
-            <>
-              <IconButton
-                size="small"
-                onClick={handleOpenOverlaySettings}
-                title="Display over other apps (background popup) settings"
-                aria-label="Overlay popup settings"
-              >
-                <OverlayIcon fontSize="small" />
-              </IconButton>
-              <IconButton
-                size="small"
-                onClick={handleOpenNotificationSettings}
-                title="Background notification & banner settings"
-                aria-label="Background notification settings"
-              >
-                <NotificationsIcon fontSize="small" />
-              </IconButton>
-            </>
-          )}
           <IconButton
             size="small"
             onClick={refreshState}
@@ -436,48 +370,6 @@ function NearbyPage() {
                 : "Nearby discovery is currently paused."}
         </Alert>
       )}
-
-      {isAndroid &&
-        serviceState &&
-        serviceState.running &&
-        !serviceState.overlayGranted && (
-          <Alert
-            severity="info"
-            action={
-              <Button
-                color="inherit"
-                size="small"
-                onClick={handleOpenOverlaySettings}
-              >
-                Enable
-              </Button>
-            }
-          >
-            Allow &quot;Display over other apps&quot; to show incoming transfer
-            popups on your home screen.
-          </Alert>
-        )}
-
-      {isAndroid &&
-        serviceState &&
-        serviceState.running &&
-        serviceState.overlayGranted &&
-        !serviceState.notificationsGranted && (
-          <Alert
-            severity="info"
-            action={
-              <Button
-                color="inherit"
-                size="small"
-                onClick={handleRequestNotifications}
-              >
-                Enable
-              </Button>
-            }
-          >
-            Enable notifications as a fallback for background transfer prompts.
-          </Alert>
-        )}
 
       <Paper
         variant="outlined"

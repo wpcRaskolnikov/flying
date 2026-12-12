@@ -11,58 +11,28 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import {
-  Folder as FolderIcon,
-  InsertDriveFile as FileIcon,
-} from "@mui/icons-material";
-import { invoke } from "@tauri-apps/api/core";
+import { InsertDriveFile as FileIcon } from "@mui/icons-material";
 import { listen } from "@tauri-apps/api/event";
 import { useSnackbar } from "../hooks";
-import type {
-  IncomingTransferRequest,
-  NearbyReceiveStatusEvent,
-} from "../types";
+import type { NearbyReceiveStatusEvent } from "../types";
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unitIdx = 0;
-  while (value >= 1024 && unitIdx < units.length - 1) {
-    value /= 1024;
-    unitIdx += 1;
-  }
-  return `${value.toFixed(unitIdx === 0 ? 0 : 1)} ${units[unitIdx]}`;
-}
-
+/**
+ * Displays live progress and completion status for accepted incoming Nearby transfers.
+ * Confirmation (Accept / Decline) is handled globally via `tauri-plugin-notification`.
+ */
 function IncomingTransferDialog() {
-  const [request, setRequest] = useState<IncomingTransferRequest | null>(null);
   const [receiveStatus, setReceiveStatus] =
     useState<NearbyReceiveStatusEvent | null>(null);
-  const [responding, setResponding] = useState(false);
   const { showSnackbar } = useSnackbar();
 
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
-    listen<IncomingTransferRequest>("incoming-transfer-request", (event) => {
-      if (!active) return;
-      setRequest(event.payload);
-      setReceiveStatus(null);
-      setResponding(false);
-    }).then((unlisten) => {
-      if (active) unlisteners.push(unlisten);
-      else unlisten();
-    });
-
     listen<NearbyReceiveStatusEvent>("nearby-receive-status", (event) => {
       if (!active) return;
       const status = event.payload;
       if (status.status === "rejected") {
-        setRequest((curr) =>
-          curr?.requestId === status.requestId ? null : curr,
-        );
         setReceiveStatus((curr) =>
           curr?.requestId === status.requestId ? null : curr,
         );
@@ -88,42 +58,17 @@ function IncomingTransferDialog() {
     };
   }, [showSnackbar]);
 
-  const handleRespond = async (accept: boolean) => {
-    if (!request) return;
-    setResponding(true);
-    try {
-      await invoke("respond_incoming_transfer", {
-        requestId: request.requestId,
-        accept,
-      });
-      if (!accept) {
-        setRequest(null);
-        setReceiveStatus(null);
-      }
-    } catch (error) {
-      showSnackbar(`Failed to respond: ${error}`, "error");
-      setRequest(null);
-      setReceiveStatus(null);
-    } finally {
-      setResponding(false);
-    }
-  };
-
   const handleClose = () => {
-    setRequest(null);
     setReceiveStatus(null);
   };
 
-  const open = request !== null || receiveStatus !== null;
+  const open = receiveStatus !== null;
   const isInProgress =
     receiveStatus?.status === "connecting" ||
     receiveStatus?.status === "transferring";
   const isFinished =
     receiveStatus?.status === "completed" || receiveStatus?.status === "error";
 
-  const displayName = receiveStatus?.fileName ?? request?.fileName ?? "";
-  const displaySender = receiveStatus?.senderName ?? request?.senderName ?? "";
-  const formattedSize = request ? formatBytes(request.totalSize) : "";
   const channelLabel =
     receiveStatus?.channel === "hotspot" ? "Hotspot Direct" : null;
 
@@ -139,32 +84,23 @@ function IncomingTransferDialog() {
         <Stack spacing={1.5} sx={{ pt: 0.5 }}>
           <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
             <Typography variant="body2" color="text.secondary">
-              From <strong>{displaySender}</strong>
+              From <strong>{receiveStatus?.senderName ?? ""}</strong>
             </Typography>
-            {request?.senderOs && (
-              <Chip label={request.senderOs} size="small" variant="outlined" />
-            )}
             {channelLabel && (
               <Chip label={channelLabel} size="small" color="primary" />
             )}
           </Stack>
 
           <Stack direction="row" spacing={1} alignItems="center">
-            {request?.isFolder ? (
-              <FolderIcon color="primary" />
-            ) : (
-              <FileIcon color="primary" />
-            )}
-            <Typography variant="subtitle1" noWrap title={displayName}>
-              {displayName}
+            <FileIcon color="primary" />
+            <Typography
+              variant="subtitle1"
+              noWrap
+              title={receiveStatus?.fileName ?? ""}
+            >
+              {receiveStatus?.fileName ?? ""}
             </Typography>
           </Stack>
-
-          {formattedSize && (
-            <Typography variant="caption" color="text.secondary">
-              Size: {formattedSize}
-            </Typography>
-          )}
 
           {receiveStatus?.status === "connecting" && (
             <Stack spacing={0.5}>
@@ -201,27 +137,7 @@ function IncomingTransferDialog() {
         </Stack>
       </DialogContent>
       <DialogActions>
-        {!receiveStatus && request && (
-          <>
-            <Button
-              color="error"
-              disabled={responding}
-              onClick={() => handleRespond(false)}
-            >
-              Decline
-            </Button>
-            <Button
-              variant="contained"
-              disabled={responding}
-              onClick={() => handleRespond(true)}
-            >
-              Accept
-            </Button>
-          </>
-        )}
-        {isInProgress && (
-          <Button disabled>Receiving…</Button>
-        )}
+        {isInProgress && <Button disabled>Receiving…</Button>}
         {isFinished && (
           <Button variant="contained" onClick={handleClose}>
             Close
