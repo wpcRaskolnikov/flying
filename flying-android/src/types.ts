@@ -53,8 +53,19 @@ export interface NearbyServiceState {
   deviceName: string;
   bluetoothEnabled: boolean;
   permissionsGranted: boolean;
+  overlayGranted: boolean;
   peers: NearbyPeerDto[];
   error: string | null;
+}
+
+export interface IncomingTransferRequest {
+  requestId: string;
+  senderDeviceId: string;
+  senderName: string;
+  senderOs: string;
+  fileName: string;
+  totalSize: number;
+  isFolder: boolean;
 }
 
 export interface NearbySendStatusEvent {

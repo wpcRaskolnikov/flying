@@ -95,6 +95,7 @@ impl<R: Runtime> Ble<R> {
         Ok(PermissionStatus {
             granted: true,
             bluetooth_enabled: enabled,
+            overlay_granted: true,
         })
     }
 
@@ -389,7 +390,23 @@ impl<R: Runtime> Ble<R> {
         if let Some(session) = session {
             session.close().await;
         }
+        self.ensure_scan_active().await;
         Ok(())
+    }
+
+    async fn ensure_scan_active(&self) {
+        let adapter_opt = {
+            let running = self.inner.running.lock().await;
+            running.as_ref().map(|s| s.adapter.clone())
+        };
+        if let Some(adapter) = adapter_opt {
+            let _ = tokio::task::spawn_blocking(move || {
+                if !adapter.scan_is_active().unwrap_or(false) {
+                    resume_scan_with_retry(&adapter);
+                }
+            })
+            .await;
+        }
     }
 
     pub async fn send_signal(&self, req: SendSignalRequest) -> Result<SignalResponse> {
@@ -440,6 +457,7 @@ impl<R: Runtime> Ble<R> {
             write_framed_request(&session.peripheral, session.chunk_size, &req.payload).await;
         if let Err(err) = write_result {
             session.close().await;
+            self.ensure_scan_active().await;
             return Err(err);
         }
 
@@ -448,6 +466,7 @@ impl<R: Runtime> Ble<R> {
                 self.inner.active_sessions.lock().await.insert(key, session);
             } else {
                 session.close().await;
+                self.ensure_scan_active().await;
             }
             return Ok(SignalResponse {
                 payload: String::new(),
@@ -462,11 +481,13 @@ impl<R: Runtime> Ble<R> {
                     self.inner.active_sessions.lock().await.insert(key, session);
                 } else {
                     session.close().await;
+                    self.ensure_scan_active().await;
                 }
                 Ok(SignalResponse { payload })
             }
             Err(err) => {
                 session.close().await;
+                self.ensure_scan_active().await;
                 Err(err)
             }
         }
@@ -525,7 +546,7 @@ async fn open_central_session(
 
         if paused_scan {
             if let Some(ref adapter) = adapter_opt {
-                let _ = adapter.scan_start();
+                resume_scan_with_retry(adapter);
             }
         }
 
@@ -538,6 +559,23 @@ async fn open_central_session(
         peripheral,
         chunk_size,
     })
+}
+
+fn resume_scan_with_retry(adapter: &Adapter) {
+    for attempt in 0..6u64 {
+        match adapter.scan_start() {
+            Ok(()) => return,
+            Err(e) => {
+                warn!(
+                    "Failed to resume BLE scan (attempt {}/6): {e}",
+                    attempt + 1
+                );
+                std::thread::sleep(Duration::from_millis(200 * (attempt + 1)));
+                let _ = adapter.scan_stop();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 async fn write_framed_request(

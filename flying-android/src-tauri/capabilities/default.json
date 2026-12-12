@@ -13,7 +13,6 @@
     "clipboard-manager:allow-write-text",
     "store:default",
     "os:default",
-    "ble:default",
-    "notification:default"
+    "ble:default"
   ]
 }
