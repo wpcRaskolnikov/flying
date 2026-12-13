@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "flying-android"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6205,7 +6205,7 @@ dependencies = [
 name = "tauri-plugin-ble"
 version = "0.1.0"
 dependencies = [
- "futures",
+ "futures-util",
  "serde",
  "serde_json",
  "simplersble",

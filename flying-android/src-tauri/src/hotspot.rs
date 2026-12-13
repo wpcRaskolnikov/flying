@@ -12,7 +12,7 @@ pub struct JoinedHotspotInfo {
 }
 
 /// Decides which side hosts the temporary SoftAP hotspot based on platform capability priority:
-/// `Windows (3) > Android (2) > Linux (1) > macOS / iOS (0)`.
+/// `Windows (3) > Linux (2) > Android (1) > macOS / iOS (0)`.
 /// When both sides run the same OS, the receiver hosts.
 pub fn should_host_hotspot(
     local_os: &str,
@@ -41,8 +41,8 @@ pub fn should_host_hotspot(
 fn os_host_priority(os: &str) -> u8 {
     match os.to_ascii_lowercase().as_str() {
         "windows" => 3,
-        "android" => 2,
-        "linux" => 1,
+        "linux" => 2,
+        "android" => 1,
         _ => 0,
     }
 }
@@ -861,14 +861,12 @@ mod tests {
             should_host_hotspot("android", "windows", true).unwrap(),
             false
         );
-        assert_eq!(
-            should_host_hotspot("android", "linux", false).unwrap(),
-            true
-        );
-        assert_eq!(
-            should_host_hotspot("linux", "android", true).unwrap(),
-            false
-        );
+        for is_receiver in [false, true] {
+            assert!(should_host_hotspot("windows", "linux", is_receiver).unwrap());
+            assert!(!should_host_hotspot("linux", "windows", is_receiver).unwrap());
+            assert!(should_host_hotspot("linux", "android", is_receiver).unwrap());
+            assert!(!should_host_hotspot("android", "linux", is_receiver).unwrap());
+        }
         assert_eq!(should_host_hotspot("linux", "macos", false).unwrap(), true);
         assert_eq!(
             should_host_hotspot("android", "android", true).unwrap(),

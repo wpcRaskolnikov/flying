@@ -1,4 +1,4 @@
-package com.flying.plugin.ble
+package com.plugin.ble
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets

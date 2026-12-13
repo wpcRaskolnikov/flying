@@ -1,4 +1,4 @@
-package com.flying.plugin.ble
+package com.plugin.ble
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -424,8 +424,6 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private var nativeScanner: BluetoothLeScanner? = null
     @Volatile
     private var scanningActive: Boolean = false
-    @Volatile
-    private var lastScanStartMs: Long = 0L
 
     private val discoveredPeers = ConcurrentHashMap<String, PeerRecord>()
     private val activeSessions = mutableMapOf<String, ActiveCentralSession>()
@@ -518,16 +516,16 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             .setServiceUuid(ParcelUuid(SERVICE_JAVA_UUID))
             .build()
 
-        // Use standard low-latency scan without optional aggressive hardware-offload hints
-        // that can drop 128-bit UUID packets on some OEM Bluetooth controllers.
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             .build()
 
         scanner.startScan(listOf(filter), settings, nativeScanCallback)
         nativeScanner = scanner
         scanningActive = true
-        lastScanStartMs = System.currentTimeMillis()
         Log.i(TAG, "Started native Android BLE scan (SCAN_MODE_LOW_LATENCY + ServiceUUID filter)")
     }
 
@@ -553,20 +551,24 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun requestBlePermissions(invoke: Invoke) {
+        val needBle = !hasAllBlePermissions()
         val needNearbyWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasHotspotHostPermission()
-        if (hasAllBlePermissions() && !needNearbyWifi) {
+        val aliases = mutableListOf<String>()
+        if (needBle) {
+            if (!isPermissionDeclared("ble")) {
+                invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
+                return
+            }
+            aliases.add("ble")
+        }
+        if (needNearbyWifi && isPermissionDeclared("wifi_nearby")) {
+            aliases.add("wifi_nearby")
+        }
+        if (aliases.isEmpty()) {
             invoke.resolve(buildPermissionStatus())
             return
         }
-        if (!isPermissionDeclared("ble")) {
-            invoke.reject("BLE permissions are not declared in AndroidManifest.xml")
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && isPermissionDeclared("wifi_nearby")) {
-            requestPermissionForAliases(arrayOf("ble", "wifi_nearby"), invoke, "blePermissionsCallback")
-        } else {
-            requestPermissionForAlias("ble", invoke, "blePermissionsCallback")
-        }
+        requestPermissionForAliases(aliases.toTypedArray(), invoke, "blePermissionsCallback")
     }
 
     @PermissionCallback
@@ -996,20 +998,6 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         super.onResume(activity)
         isForeground = true
 
-        // Recover low-latency BLE scanning if Android throttled it while backgrounded.
-        val now = System.currentTimeMillis()
-        if (scanningActive &&
-            now - lastScanStartMs > 20_000L &&
-            hasAllBlePermissions() &&
-            isBluetoothAdapterEnabled()
-        ) {
-            try {
-                stopNativeScan()
-                startNativeScan()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to refresh native BLE scan on resume: ${e.message}")
-            }
-        }
 
         val overlayToRemove: View?
         val pending: PendingIncomingPrompt?

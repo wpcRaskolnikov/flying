@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use simplersble::{
     Adapter, CharacteristicCapability, ClientEvent, LocalCharacteristic, LocalCharacteristicEvent,
     LocalPeripheral, Peripheral, ScanEvent,
 };
-use tauri::{plugin::PluginApi, AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Runtime, plugin::PluginApi};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -18,9 +18,9 @@ use crate::models::*;
 #[cfg(target_os = "linux")]
 use crate::protocol::encode_manufacturer_data;
 use crate::protocol::{
-    chunk_bytes, decode_complete_frame, decode_manufacturer_data, encode_frame,
-    fallback_device_id_from_address, FrameAssembler, DEFAULT_NOTIFY_CHUNK_SIZE, FLYING_COMPANY_ID,
-    FLYING_RESPONSE_CHAR_UUID, FLYING_SERVICE_UUID, FLYING_SIGNAL_CHAR_UUID,
+    DEFAULT_NOTIFY_CHUNK_SIZE, FLYING_COMPANY_ID, FLYING_RESPONSE_CHAR_UUID, FLYING_SERVICE_UUID,
+    FLYING_SIGNAL_CHAR_UUID, FrameAssembler, chunk_bytes, decode_complete_frame,
+    decode_manufacturer_data, encode_frame, fallback_device_id_from_address,
 };
 
 const DEFAULT_SIGNAL_TIMEOUT_MS: u64 = 65_000;
@@ -260,10 +260,8 @@ impl<R: Runtime> Ble<R> {
                                 "[ble-desktop] received inbound BLE frame ({} bytes)",
                                 payload.len()
                             );
-                            let _ = app_signal.emit(
-                                EVENT_SIGNAL_RECEIVED,
-                                IncomingSignalEvent { payload },
-                            );
+                            let _ = app_signal
+                                .emit(EVENT_SIGNAL_RECEIVED, IncomingSignalEvent { payload });
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -566,10 +564,7 @@ fn resume_scan_with_retry(adapter: &Adapter) {
         match adapter.scan_start() {
             Ok(()) => return,
             Err(e) => {
-                warn!(
-                    "Failed to resume BLE scan (attempt {}/6): {e}",
-                    attempt + 1
-                );
+                warn!("Failed to resume BLE scan (attempt {}/6): {e}", attempt + 1);
                 std::thread::sleep(Duration::from_millis(200 * (attempt + 1)));
                 let _ = adapter.scan_stop();
                 std::thread::sleep(Duration::from_millis(100));

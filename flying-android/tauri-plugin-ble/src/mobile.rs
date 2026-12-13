@@ -1,9 +1,9 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tauri::{
+    AppHandle, Emitter, Runtime,
     ipc::{Channel, InvokeResponseBody},
     plugin::{PluginApi, PluginHandle},
-    AppHandle, Emitter, Runtime,
 };
 use tracing::warn;
 
@@ -26,14 +26,14 @@ struct DiscoveredPeersResponse {
 #[derive(Serialize)]
 struct EmptyArgs {}
 
-// Initializes the Android Kotlin plugin class (`com.flying.plugin.ble.BlePlugin`)
+// Initializes the Android Kotlin plugin class (`com.plugin.ble.BlePlugin`)
 // and wires native events through Tauri IPC channels onto `AppHandle`.
 pub fn init<R: Runtime, C: DeserializeOwned>(
     app: &AppHandle<R>,
     api: PluginApi<R, C>,
 ) -> Result<Ble<R>> {
     #[cfg(target_os = "android")]
-    let handle = api.register_android_plugin("com.flying.plugin.ble", "BlePlugin")?;
+    let handle = api.register_android_plugin("com.plugin.ble", "BlePlugin")?;
 
     let app_peer = app.clone();
     let peer_channel = Channel::new(move |body| {
@@ -120,18 +120,12 @@ impl<R: Runtime> Ble<R> {
     }
 
     pub async fn start(&self, config: LocalDeviceInfo) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("start", config)
-            .await?;
+        let _: serde_json::Value = self.0.run_mobile_plugin_async("start", config).await?;
         Ok(())
     }
 
     pub async fn stop(&self) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("stop", EmptyArgs {})
-            .await?;
+        let _: serde_json::Value = self.0.run_mobile_plugin_async("stop", EmptyArgs {}).await?;
         Ok(())
     }
 
@@ -159,10 +153,7 @@ impl<R: Runtime> Ble<R> {
     }
 
     pub async fn reply_signal(&self, req: ReplySignalRequest) -> Result<()> {
-        let _: serde_json::Value = self
-            .0
-            .run_mobile_plugin_async("replySignal", req)
-            .await?;
+        let _: serde_json::Value = self.0.run_mobile_plugin_async("replySignal", req).await?;
         Ok(())
     }
 

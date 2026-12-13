@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "com.flying.plugin.ble"
+    namespace = "com.plugin.ble"
     compileSdk = 36
 
     defaultConfig {

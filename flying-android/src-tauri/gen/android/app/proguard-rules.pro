@@ -27,4 +27,4 @@
 -keep enum org.simpleble.** { *; }
 -keepclassmembers class org.simpleble.** { *; }
 -dontwarn org.simpleble.**
--keep class com.flying.plugin.ble.** { *; }
+-keep class com.plugin.ble.** { *; }

@@ -9,4 +9,4 @@
 -dontwarn org.simpleble.**
 
 # Keep Flying BLE plugin classes, commands, callbacks, and InvokeArg DTOs
--keep class com.flying.plugin.ble.** { *; }
+-keep class com.plugin.ble.** { *; }
