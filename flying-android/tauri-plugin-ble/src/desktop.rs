@@ -95,7 +95,6 @@ impl<R: Runtime> Ble<R> {
         Ok(PermissionStatus {
             granted: true,
             bluetooth_enabled: enabled,
-            overlay_granted: true,
         })
     }
 

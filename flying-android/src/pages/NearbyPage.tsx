@@ -150,10 +150,11 @@ function NearbyPage() {
   const handleOpenOverlaySettings = useCallback(async () => {
     try {
       await invoke("nearby_open_overlay_settings");
+      await refreshState();
     } catch (error) {
       showSnackbar(`Failed to open overlay settings: ${error}`, "error");
     }
-  }, [showSnackbar]);
+  }, [refreshState, showSnackbar]);
 
   const sendToPeer = useCallback(
     async (deviceId: string, fileUri: string) => {
@@ -355,7 +356,7 @@ function NearbyPage() {
             size="small"
             variant={isRunning ? "filled" : "outlined"}
           />
-          {isAndroid && (
+          {isAndroid && !serviceState?.overlayGranted && (
             <IconButton
               size="small"
               onClick={handleOpenOverlaySettings}

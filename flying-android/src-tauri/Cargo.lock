@@ -1717,6 +1717,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-android-fs",
+ "tauri-plugin-android-overlay",
  "tauri-plugin-ble",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
@@ -6198,6 +6199,16 @@ dependencies = [
  "tauri",
  "tauri-plugin",
  "tauri-plugin-fs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tauri-plugin-android-overlay"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
  "thiserror 2.0.21",
 ]
 

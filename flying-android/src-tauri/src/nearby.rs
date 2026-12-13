@@ -26,10 +26,7 @@ use crate::hotspot::{HotspotSession, should_host_hotspot};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
 #[cfg(target_os = "android")]
-use tauri_plugin_ble::{
-    DismissIncomingPromptRequest, EVENT_INCOMING_DECISION, IncomingTransferDecisionEvent,
-    ShowIncomingPromptRequest,
-};
+use tauri_plugin_android_overlay::{AndroidOverlayExt, PermissionState};
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -138,17 +135,31 @@ pub struct NearbyServiceState {
     pub error: Option<String>,
 }
 
-#[cfg(target_os = "android")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IncomingTransferRequest {
-    pub request_id: String,
-    pub sender_device_id: String,
-    pub sender_name: String,
-    pub sender_os: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub is_folder: bool,
+struct IncomingTransferRequest<'a> {
+    request_id: &'a str,
+    sender_device_id: &'a str,
+    sender_name: &'a str,
+    sender_os: &'a str,
+    file_name: &'a str,
+    total_size: u64,
+    is_folder: bool,
+}
+
+impl IncomingTransferRequest<'_> {
+    fn message(&self) -> String {
+        let kind = if self.is_folder { "folder" } else { "file" };
+        let mut sender = self.sender_name.to_owned();
+        if !self.sender_os.trim().is_empty() {
+            sender.push_str(&format!(" ({})", self.sender_os));
+        }
+        let mut message = format!("{sender} wants to send {kind}:\n\n{}", self.file_name);
+        if self.total_size > 0 {
+            message.push_str(&format!(" ({})", format_human_bytes(self.total_size)));
+        }
+        message
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -350,27 +361,6 @@ pub fn setup(app: &AppHandle) {
         });
     });
 
-    // 2b. On Android, listen for decisions from the native AlertDialog / System Overlay
-    #[cfg(target_os = "android")]
-    {
-        let state_decision = state.clone();
-        app.listen(EVENT_INCOMING_DECISION, move |event| {
-            let Ok(decision) =
-                serde_json::from_str::<IncomingTransferDecisionEvent>(event.payload())
-            else {
-                return;
-            };
-            if let Some(tx) = state_decision
-                .pending_incoming
-                .lock()
-                .unwrap()
-                .remove(&decision.request_id)
-            {
-                let _ = tx.send(decision.accepted);
-            }
-        });
-    }
-
     // 3. Background peer TTL expiration sweep
     let app_sweep = app.clone();
     let state_sweep = state.clone();
@@ -513,8 +503,8 @@ pub async fn nearby_update_config(
 pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        app.ble()
-            .open_overlay_settings()
+        app.android_overlay()
+            .request_permissions()
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -666,6 +656,14 @@ async fn stop_ble_internal(app: &AppHandle, state: &Arc<NearbyState>) -> Result<
     res
 }
 
+#[cfg(target_os = "android")]
+async fn overlay_granted(app: &AppHandle) -> bool {
+    matches!(
+        app.android_overlay().check_permissions().await,
+        Ok(PermissionState::Granted)
+    )
+}
+
 async fn build_service_state(
     app: &AppHandle,
     state: &Arc<NearbyState>,
@@ -686,7 +684,10 @@ async fn build_service_state(
         device_name,
         bluetooth_enabled: perm.bluetooth_enabled,
         permissions_granted: perm.granted,
-        overlay_granted: perm.overlay_granted,
+        #[cfg(target_os = "android")]
+        overlay_granted: overlay_granted(app).await,
+        #[cfg(not(target_os = "android"))]
+        overlay_granted: true,
         peers,
         error,
     })
@@ -695,6 +696,71 @@ async fn build_service_state(
 // ---------------------------------------------------------------------------
 // Inbound transfer flow (Receiver) — pure SoftAP
 // ---------------------------------------------------------------------------
+
+async fn confirm_incoming_transfer(
+    app: &AppHandle,
+    state: &Arc<NearbyState>,
+    request: IncomingTransferRequest<'_>,
+) -> bool {
+    #[cfg(target_os = "android")]
+    if overlay_granted(app).await {
+        match app
+            .android_overlay()
+            .confirm(request.message())
+            .title("Incoming Nearby Transfer")
+            .ok_label("Accept")
+            .cancel_label("Decline")
+            .show()
+            .await
+        {
+            Ok(accepted) => return accepted,
+            Err(e) => warn!("Could not show overlay, using in-app confirmation: {e}"),
+        }
+    }
+
+    // Only callback-based dialogs need a pending response channel.
+    let (tx, rx) = oneshot::channel();
+    state
+        .pending_incoming
+        .lock()
+        .unwrap()
+        .insert(request.request_id.to_owned(), tx);
+
+    #[cfg(target_os = "android")]
+    if let Err(e) = app.emit(EVENT_INCOMING_REQUEST, &request) {
+        warn!("Failed to display in-app confirmation: {e}");
+        state
+            .pending_incoming
+            .lock()
+            .unwrap()
+            .remove(request.request_id);
+        return false;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+        let state = state.clone();
+        let request_id = request.request_id.to_owned();
+        app.dialog()
+            .message(request.message())
+            .title("Incoming Nearby Transfer")
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Accept".to_string(),
+                "Decline".to_string(),
+            ))
+            .show(move |accepted| {
+                if let Some(tx) = state.pending_incoming.lock().unwrap().remove(&request_id) {
+                    let _ = tx.send(accepted);
+                }
+            });
+    }
+
+    rx.await.unwrap_or(false)
+}
 
 async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payload: String) {
     let msg = match serde_json::from_str::<SignalMessage>(&raw_payload) {
@@ -730,110 +796,24 @@ async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payl
             is_folder,
             x25519_pubkey,
         } => {
-            let (tx, rx) = oneshot::channel::<bool>();
-            state
-                .pending_incoming
-                .lock()
-                .unwrap()
-                .insert(request_id.clone(), tx);
-
-            #[cfg(not(target_os = "android"))]
-            {
-                let _ = &sender_device_id;
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window
-                        .request_user_attention(Some(tauri::UserAttentionType::Informational));
-                }
-                let kind_label = if is_folder { "folder" } else { "file" };
-                let size_str = format_human_bytes(total_size);
-                let os_suffix = if sender_os.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({sender_os})")
-                };
-                let size_suffix = if size_str.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({size_str})")
-                };
-                let message = format!(
-                    "{sender_name}{os_suffix} wants to send {kind_label}:\n\n{file_name}{size_suffix}"
-                );
-                let state_dialog = state.clone();
-                let req_id_dialog = request_id.clone();
-                app.dialog()
-                    .message(message)
-                    .title("Incoming Nearby Transfer")
-                    .kind(MessageDialogKind::Info)
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        "Accept".to_string(),
-                        "Decline".to_string(),
-                    ))
-                    .show(move |accepted| {
-                        if let Some(tx) = state_dialog
-                            .pending_incoming
-                            .lock()
-                            .unwrap()
-                            .remove(&req_id_dialog)
-                        {
-                            let _ = tx.send(accepted);
-                        }
-                    });
-            }
-
-            #[cfg(target_os = "android")]
-            {
-                let shown = match app
-                    .ble()
-                    .show_incoming_prompt(ShowIncomingPromptRequest {
-                        request_id: request_id.clone(),
-                        sender_name: sender_name.clone(),
-                        sender_os: sender_os.clone(),
-                        file_name: file_name.clone(),
-                        total_size,
-                        is_folder,
-                    })
-                    .await
-                {
-                    Ok(res) => res.shown,
-                    Err(e) => {
-                        warn!("Failed to display native Android incoming prompt: {e}");
-                        false
-                    }
-                };
-
-                if !shown {
-                    let req_event = IncomingTransferRequest {
-                        request_id: request_id.clone(),
-                        sender_device_id,
-                        sender_name: sender_name.clone(),
-                        sender_os: sender_os.clone(),
-                        file_name: file_name.clone(),
-                        total_size,
-                        is_folder,
-                    };
-                    let _ = app.emit(EVENT_INCOMING_REQUEST, req_event);
-                }
-            }
-
-            let accepted = match tokio::time::timeout(INCOMING_CONFIRM_TIMEOUT, rx).await {
-                Ok(Ok(true)) => true,
-                Ok(Ok(false)) => false,
-                Ok(Err(_)) | Err(_) => {
-                    state.pending_incoming.lock().unwrap().remove(&request_id);
-                    false
-                }
+            let request = IncomingTransferRequest {
+                request_id: &request_id,
+                sender_device_id: &sender_device_id,
+                sender_name: &sender_name,
+                sender_os: &sender_os,
+                file_name: &file_name,
+                total_size,
+                is_folder,
             };
-
-            #[cfg(target_os = "android")]
-            {
-                let _ = app
-                    .ble()
-                    .dismiss_incoming_prompt(DismissIncomingPromptRequest {
-                        request_id: request_id.clone(),
-                    })
-                    .await;
-            }
+            let accepted = tokio::time::timeout(
+                INCOMING_CONFIRM_TIMEOUT,
+                confirm_incoming_transfer(&app, &state, request),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                state.pending_incoming.lock().unwrap().remove(&request_id);
+                false
+            });
 
             if !accepted {
                 reply_decision_error(&app, &request_id, "Declined by receiver").await;
@@ -2274,7 +2254,6 @@ fn save_bool_setting(app: &AppHandle, key: &str, value: bool) {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 fn format_human_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
@@ -2300,6 +2279,38 @@ fn format_human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_prompt_formats_metadata_and_preserves_fallback_payload() {
+        let request = IncomingTransferRequest {
+            request_id: "req-1",
+            sender_device_id: "11223344",
+            sender_name: "Laptop",
+            sender_os: "linux",
+            file_name: "photo.jpg",
+            total_size: 4096,
+            is_folder: false,
+        };
+        assert_eq!(
+            request.message(),
+            "Laptop (linux) wants to send file:\n\nphoto.jpg (4.0 KB)"
+        );
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "requestId": "req-1", "senderDeviceId": "11223344", "senderName": "Laptop",
+                "senderOs": "linux", "fileName": "photo.jpg", "totalSize": 4096, "isFolder": false
+            })
+        );
+        let folder = IncomingTransferRequest {
+            sender_os: "",
+            file_name: "Photos",
+            total_size: 0,
+            is_folder: true,
+            ..request
+        };
+        assert_eq!(folder.message(), "Laptop wants to send folder:\n\nPhotos");
+    }
 
     #[test]
     fn x25519_hkdf_and_hotspot_aes_gcm_roundtrip() {
