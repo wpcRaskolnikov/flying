@@ -1,14 +1,14 @@
 [package]
 name = "tauri-plugin-android-overlay"
 version = "0.1.0"
-authors = [ "You" ]
-description = ""
+authors = ["wpcRaskolnikov <22pcwang@stu.edu.cn>"]
+description = "Show native confirmation dialogs over other apps on Android."
 edition = "2024"
 rust-version = "1.92"
 exclude = ["/examples", "/dist-js", "/guest-js", "/node_modules"]
 links = "tauri-plugin-android-overlay"
 
-[dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 tauri = { version = "2.13.0" }
 serde = "1.0"
 thiserror = "2"

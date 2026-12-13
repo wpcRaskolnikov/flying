@@ -1,34 +1,50 @@
 use serde::de::DeserializeOwned;
 use tauri::{
-  plugin::{PluginApi, PluginHandle},
-  AppHandle, Runtime,
+    Runtime,
+    plugin::{PluginApi, PluginHandle},
 };
 
-use crate::models::*;
+use crate::{PermissionState, Result, models::ConfirmRequest};
 
-#[cfg(target_os = "ios")]
-tauri::ios_plugin_binding!(init_plugin_android_overlay);
+const PLUGIN_IDENTIFIER: &str = "com.plugin.android_overlay";
 
-// initializes the Kotlin or Swift plugin classes
-pub fn init<R: Runtime, C: DeserializeOwned>(
-  _app: &AppHandle<R>,
-  api: PluginApi<R, C>,
-) -> crate::Result<AndroidOverlay<R>> {
-  #[cfg(target_os = "android")]
-  let handle = api.register_android_plugin("com.plugin.android_overlay", "ExamplePlugin")?;
-  #[cfg(target_os = "ios")]
-  let handle = api.register_ios_plugin(init_plugin_android_overlay)?;
-  Ok(AndroidOverlay(handle))
+pub(crate) fn init<R: Runtime, C: DeserializeOwned>(
+    api: PluginApi<R, C>,
+) -> Result<AndroidOverlay<R>> {
+    api.register_android_plugin(PLUGIN_IDENTIFIER, "OverlayPlugin")
+        .map(AndroidOverlay)
+        .map_err(Into::into)
 }
 
-/// Access to the android-overlay APIs.
 pub struct AndroidOverlay<R: Runtime>(PluginHandle<R>);
 
+impl<R: Runtime> Clone for AndroidOverlay<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 impl<R: Runtime> AndroidOverlay<R> {
-  pub fn ping(&self, payload: PingRequest) -> crate::Result<PingResponse> {
-    self
-      .0
-      .run_mobile_plugin("ping", payload)
-      .map_err(Into::into)
-  }
+    pub async fn check_permissions(&self) -> Result<PermissionState> {
+        self.0
+            .run_mobile_plugin_async("checkPermissions", ())
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Requests overlay permission through Android's system settings
+    /// and returns the resulting permission state.
+    pub async fn request_permissions(&self) -> Result<PermissionState> {
+        self.0
+            .run_mobile_plugin_async("requestPermissions", ())
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn show_confirm(&self, request: ConfirmRequest) -> Result<bool> {
+        self.0
+            .run_mobile_plugin_async("confirm", request)
+            .await
+            .map_err(Into::into)
+    }
 }
