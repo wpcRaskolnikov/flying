@@ -1,9 +1,10 @@
+use std::{io, sync::Arc};
 #[cfg(target_os = "android")]
 use tauri::plugin::mobile::PluginInvokeError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     #[error("Wi-Fi operation is not supported")]
@@ -27,17 +28,23 @@ pub enum Error {
     #[error("Wi-Fi backend: {0}")]
     Platform(String),
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(Arc<io::Error>),
     #[cfg(target_os = "android")]
     #[error(transparent)]
-    PluginInvoke(PluginInvokeError),
+    PluginInvoke(Arc<PluginInvokeError>),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
 }
 
 #[cfg(target_os = "android")]
 impl From<PluginInvokeError> for Error {
     fn from(error: PluginInvokeError) -> Self {
         let PluginInvokeError::InvokeRejected(response) = &error else {
-            return Self::PluginInvoke(error);
+            return Self::PluginInvoke(Arc::new(error));
         };
         match response.code.as_deref() {
             Some("NO_ADAPTER") => Self::NoAdapter,
@@ -48,7 +55,7 @@ impl From<PluginInvokeError> for Error {
             Some("CANCELLED") => Self::Cancelled,
             Some("LOST") => Self::Lost,
             Some("PLATFORM") => Self::Platform(response.to_string()),
-            _ => Self::PluginInvoke(error),
+            _ => Self::PluginInvoke(Arc::new(error)),
         }
     }
 }

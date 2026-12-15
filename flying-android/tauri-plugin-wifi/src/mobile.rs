@@ -119,21 +119,21 @@ impl<R: Runtime> AndroidWifi<R> {
     }
 
     pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
-        if ctx.stopped() {
+        if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
 
         let id = ctx.id;
         let result = async {
             let data = ctx
-                .until_stopped(self.start(id, request))
+                .run_until_cancelled(self.start(id, request))
                 .await
                 .ok_or(Error::Cancelled)??;
             ctx.ready(data)?;
             let ended = self
                 .0
                 .run_mobile_plugin_async::<()>("waitForEnd", json!({ "id": id.to_string() }));
-            match ctx.until_stopped(ended).await {
+            match ctx.run_until_cancelled(ended).await {
                 None => Ok(()),
                 Some(Ok(())) => Err(Error::Lost),
                 Some(Err(error)) => Err(error.into()),

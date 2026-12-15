@@ -1,5 +1,4 @@
 use std::{sync::Arc, time::Duration};
-use uuid::Uuid;
 
 use crate::{Error, Result, platform::Connection};
 
@@ -18,15 +17,7 @@ pub(crate) enum Operation {
     Hotspot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    Failed,
-    Lost,
-    Stopped,
-}
-
 pub struct ConnectOptions {
-    pub operation_id: String,
     pub ssid: String,
     pub password: String,
     pub timeout: Duration,
@@ -35,7 +26,6 @@ pub struct ConnectOptions {
 impl ConnectOptions {
     pub fn new(ssid: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
-            operation_id: Uuid::new_v4().to_string(),
             ssid: ssid.into(),
             password: password.into(),
             timeout: Duration::from_secs(45),
@@ -44,14 +34,12 @@ impl ConnectOptions {
 }
 
 pub struct HotspotOptions {
-    pub operation_id: String,
     pub timeout: Duration,
 }
 
 impl Default for HotspotOptions {
     fn default() -> Self {
         Self {
-            operation_id: Uuid::new_v4().to_string(),
             timeout: Duration::from_secs(30),
         }
     }
@@ -79,6 +67,8 @@ impl Credentials {
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn generate() -> Self {
+        use uuid::Uuid;
+
         Self {
             ssid: format!("WiFi-{}", &Uuid::new_v4().simple().to_string()[..8]),
             password: Uuid::new_v4().simple().to_string(),
