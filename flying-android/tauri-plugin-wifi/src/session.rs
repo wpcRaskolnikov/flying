@@ -1,11 +1,13 @@
 use crate::{Credentials, Error, Operation, Result, SessionData, platform::Connection};
 use std::{
+    net::Ipv4Addr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
+use tauri::Runtime;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -149,7 +151,7 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn connection(self: &Arc<Self>, id: u64) -> Result<(Arc<Connection>, Context)> {
+    fn connection(self: &Arc<Self>, id: u64) -> Result<(Arc<Connection>, Context)> {
         let slots = self.slots.lock().unwrap();
         let session = slots.connection(id).ok_or(Error::Lost)?;
         let connection = session.active_connection()?;
@@ -304,13 +306,44 @@ impl Drop for SessionLease {
 }
 
 #[must_use = "dropping the connection requests disconnection"]
-pub struct WifiConnection {
+pub struct WifiConnection<R: Runtime> {
     pub(crate) lease: SessionLease,
+    #[cfg(target_os = "android")]
+    pub(crate) android: crate::platform::AndroidWifi<R>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) runtime: std::marker::PhantomData<fn() -> R>,
 }
 
-impl WifiConnection {
-    pub fn id(&self) -> u64 {
-        self.lease.id
+impl<R: Runtime> WifiConnection<R> {
+    pub async fn gateway_ip(&self) -> Result<Option<Ipv4Addr>> {
+        self.query_gateway(false).await
+    }
+
+    pub async fn wait_for_gateway(&self, timeout: Duration) -> Result<Ipv4Addr> {
+        tokio::time::timeout(timeout, self.query_gateway(true))
+            .await
+            .map_err(|_| Error::GatewayUnavailable)??
+            .ok_or(Error::GatewayUnavailable)
+    }
+
+    async fn query_gateway(&self, wait: bool) -> Result<Option<Ipv4Addr>> {
+        let (connection, ctx) = self.lease.sessions.connection(self.lease.id)?;
+        #[cfg(target_os = "android")]
+        let _ = connection;
+
+        let query = async {
+            loop {
+                #[cfg(target_os = "android")]
+                let ip = self.android.gateway_ip(self.lease.id).await?;
+                #[cfg(not(target_os = "android"))]
+                let ip = connection.gateway_ip().await?;
+                if !wait || ip.is_some() {
+                    return Ok(ip);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        ctx.run_until_cancelled(query).await.ok_or(Error::Lost)?
     }
 
     pub async fn wait_for_end(&self) -> Result<()> {
@@ -334,9 +367,6 @@ pub struct WifiHotspot {
 }
 
 impl WifiHotspot {
-    pub fn id(&self) -> u64 {
-        self.lease.id
-    }
     pub fn ssid(&self) -> &str {
         &self.credentials.ssid
     }
