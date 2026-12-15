@@ -1,4 +1,15 @@
 <resources>
     <string name="app_name">flying-android</string>
     <string name="main_activity_title">flying-android</string>
+    <string name="nearby_channel">Nearby sharing</string>
+    <string name="nearby_title">Flying · Nearby sharing</string>
+    <string name="nearby_listening">Ready to receive files from nearby devices</string>
+    <string name="nearby_connecting">Preparing a nearby transfer…</string>
+    <string name="nearby_waiting">Waiting for confirmation…</string>
+    <string name="nearby_incoming">Incoming transfer · Waiting for your approval</string>
+    <string name="nearby_starting">Starting secure transfer…</string>
+    <string name="nearby_sending">Sending · %1$d%%</string>
+    <string name="nearby_receiving">Receiving · %1$d%%</string>
+    <string name="nearby_stop">Turn off Nearby</string>
+    <string name="nearby_cancel">Cancel transfer</string>
 </resources>

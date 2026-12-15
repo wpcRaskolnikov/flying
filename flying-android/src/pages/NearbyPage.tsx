@@ -173,6 +173,13 @@ function NearbyPage() {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
+    listen("nearby-stopped", () => {
+      if (active) void refreshState();
+    }).then((unlisten) => {
+      if (active) unlisteners.push(unlisten);
+      else unlisten();
+    });
+
     listen<NearbyPeerDto[]>("nearby-peers-updated", (event) => {
       if (!active) return;
       setPeers(event.payload);

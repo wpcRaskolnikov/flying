@@ -21,6 +21,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::hotspot::{self, Endpoint, HotspotCredentials, WifiRoles};
+#[cfg(target_os = "android")]
+use crate::nearby_service::NearbyService;
 
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
@@ -604,8 +606,31 @@ async fn start_ble_internal(
     state: &Arc<NearbyState>,
     request_perms: bool,
 ) -> Result<(), String> {
-    let _guard = state.lifecycle_lock.lock().await;
+    let guard = state.lifecycle_lock.lock().await;
+    // Auto-start may have been queued before a notification action disabled Nearby.
+    if !state.config.lock().unwrap().enabled {
+        return Ok(());
+    }
+    let result = start_ble(app, state, request_perms).await;
+    let running = result.is_ok();
+    *state.running.lock().unwrap() = running;
+    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
+    #[cfg(target_os = "android")]
+    app.state::<NearbyService>().set_listening(running);
+    drop(guard);
 
+    #[cfg(target_os = "android")]
+    if running && request_perms {
+        crate::nearby_service::request_notifications(app).await;
+    }
+    result
+}
+
+async fn start_ble(
+    app: &AppHandle,
+    state: &NearbyState,
+    request_perms: bool,
+) -> Result<(), String> {
     let perm = if request_perms {
         app.ble()
             .request_permissions()
@@ -619,17 +644,10 @@ async fn start_ble_internal(
     };
 
     if !perm.granted {
-        let msg = "Bluetooth permissions not granted".to_string();
-        *state.last_error.lock().unwrap() = Some(msg.clone());
-        *state.running.lock().unwrap() = false;
-        return Err(msg);
+        return Err("Bluetooth permissions not granted".into());
     }
-
     if !perm.bluetooth_enabled {
-        let msg = "Bluetooth is turned off".to_string();
-        *state.last_error.lock().unwrap() = Some(msg.clone());
-        *state.running.lock().unwrap() = false;
-        return Err(msg);
+        return Err("Bluetooth is turned off".into());
     }
 
     let info = {
@@ -641,28 +659,20 @@ async fn start_ble_internal(
         }
     };
 
-    match app.ble().start(info).await {
-        Ok(()) => {
-            *state.running.lock().unwrap() = true;
-            *state.last_error.lock().unwrap() = None;
-            info!("Nearby BLE discovery & GATT signaling started");
-            Ok(())
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            *state.running.lock().unwrap() = false;
-            *state.last_error.lock().unwrap() = Some(msg.clone());
-            Err(msg)
-        }
-    }
+    app.ble().start(info).await.map_err(|e| e.to_string())?;
+    info!("Nearby BLE discovery & GATT signaling started");
+    Ok(())
 }
 
 async fn stop_ble_internal(app: &AppHandle, state: &Arc<NearbyState>) -> Result<(), String> {
     let _guard = state.lifecycle_lock.lock().await;
-    let res = app.ble().stop().await.map_err(|e| e.to_string());
     *state.running.lock().unwrap() = false;
+    let res = app.ble().stop().await.map_err(|e| e.to_string());
+    #[cfg(target_os = "android")]
+    app.state::<NearbyService>().set_listening(false);
     state.peers.lock().unwrap().clear();
     let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
+    let _ = app.emit("nearby-stopped", ());
     res
 }
 
@@ -865,6 +875,13 @@ struct Transfer<'a> {
 impl Transfer<'_> {
     fn status(&self, status: &str, progress: Option<u8>, message: Option<String>) {
         let req = &self.request;
+        #[cfg(target_os = "android")]
+        self.app.state::<NearbyService>().update(
+            req.request_id,
+            matches!(self.direction, Direction::Receive { .. }),
+            status,
+            progress,
+        );
         let channel = (!matches!(status, "waiting" | "rejected")).then(|| "hotspot".to_string());
         match self.direction {
             Direction::Send { peer, .. } => emit_send_status(
@@ -921,6 +938,10 @@ impl Transfer<'_> {
                 public_key,
             } => {
                 let id = self.request.request_id;
+                #[cfg(target_os = "android")]
+                self.app
+                    .state::<NearbyService>()
+                    .update(id, true, "waiting", None);
                 let accepted = tokio::time::timeout(
                     INCOMING_CONFIRM_TIMEOUT,
                     confirm_incoming_transfer(self.app, state, &self.request),
@@ -1151,6 +1172,8 @@ impl Transfer<'_> {
         output_dir: Option<&std::path::Path>,
     ) -> Result<(), String> {
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let mut cancellation = self.app.state::<NearbyService>().cancellation();
         self.status("transferring", Some(0), None);
         let (tx, mut rx) = mpsc::channel(32);
         let operation = async {
@@ -1187,6 +1210,13 @@ impl Transfer<'_> {
                     .await;
                     result.map_err(|e| format!("Send failed: {e}"))
                 }
+            }
+        };
+        #[cfg(target_os = "android")]
+        let operation = async {
+            tokio::select! {
+                result = operation => result,
+                _ = cancellation.changed() => Err("Nearby transfer cancelled".into()),
             }
         };
         tokio::pin!(operation);

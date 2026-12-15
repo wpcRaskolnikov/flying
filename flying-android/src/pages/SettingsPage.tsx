@@ -12,6 +12,7 @@ import {
 } from "@mui/material";
 import { Folder as FolderIcon } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { useAtom } from "jotai";
 import { portAtom } from "../store";
@@ -46,10 +47,14 @@ function SettingsPage() {
   };
 
   useEffect(() => {
+    const stopped = listen("nearby-stopped", () => setNearbyEnabled(false));
     loadSettings();
     getVersion().then(setVersion).catch((error) => {
       console.error("Failed to load app version:", error);
     });
+    return () => {
+      void stopped.then((unlisten) => unlisten());
+    };
   }, []);
 
   const handleSaveDeviceName = async () => {

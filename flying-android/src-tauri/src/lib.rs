@@ -3,6 +3,8 @@ mod discovery;
 mod file_picker;
 mod hotspot;
 mod nearby;
+#[cfg(any(target_os = "android", test))]
+mod nearby_service;
 mod receiver;
 mod room_manager;
 mod sender;
@@ -43,7 +45,8 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_android_fs::init())
-        .plugin(tauri_plugin_android_overlay::init());
+        .plugin(tauri_plugin_android_overlay::init())
+        .plugin(nearby_service::init());
 
     builder
         .plugin(tauri_plugin_ble::init())
