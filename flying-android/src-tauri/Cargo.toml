@@ -1,6 +1,6 @@
 [package]
 name = "flying-android"
-version = "1.0.19"
+version = "1.0.20"
 description = "A simple, secure, and fast file transfer tool"
 authors = ["wpcRaskolnikov <22pcwang@stu.edu.cn>"]
 edition = "2024"
@@ -28,7 +28,6 @@ tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-store = "2"
 ring = "0.17.14"
-socket2 = "0.6.3"
 yrs = { version = "0.25.0", features = ["sync"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
@@ -36,6 +35,7 @@ tracing = "0.1"
 anyhow = "1.0.102"
 tauri-plugin-os = "2"
 tauri-plugin-ble = { path = "../tauri-plugin-ble" }
+tauri-plugin-wifi = { path = "../tauri-plugin-wifi" }
 base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 
@@ -46,9 +46,3 @@ tauri-plugin-updater = "2"
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-android-fs = "24.1.0"
 tauri-plugin-android-overlay = { path = "../tauri-plugin-android-overlay" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-wifidirect-legacy-ap = "0.4"
