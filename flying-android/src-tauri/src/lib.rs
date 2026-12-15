@@ -47,6 +47,7 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_ble::init())
+        .plugin(tauri_plugin_wifi::init())
         .setup(|app| {
             nearby::setup(app.handle());
             Ok(())

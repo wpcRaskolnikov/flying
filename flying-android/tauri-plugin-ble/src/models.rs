@@ -65,8 +65,7 @@ pub struct SendSignalRequest {
     pub payload: String,
     /// Timeout waiting for a framed response on the Read characteristic, in milliseconds (default: 65000).
     pub timeout_ms: Option<u64>,
-    /// When true, keep the GATT session open after receiving the response so follow-up
-    /// signaling (e.g., SoftAP fallback) can reuse it without reconnecting BLE.
+    /// When true, keep the GATT session open after receiving the response for follow-up signals.
     pub keep_alive: Option<bool>,
     /// When false, write the signal without polling for a response (default: true).
     pub wait_for_response: Option<bool>,
@@ -94,25 +93,4 @@ pub struct ReplySignalRequest {
 #[serde(rename_all = "camelCase")]
 pub struct IncomingSignalEvent {
     pub payload: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HotspotCredentialsDto {
-    pub ssid: String,
-    pub password: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JoinHotspotRequest {
-    pub ssid: String,
-    pub password: String,
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JoinHotspotResponse {
-    pub gateway_ip: String,
 }

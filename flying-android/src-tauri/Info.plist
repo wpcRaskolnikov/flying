@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Flying uses Bluetooth to discover nearby devices and agree on file transfers.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Flying needs access to Wi-Fi network information to join the other device’s temporary hotspot.</string>
+</dict>
+</plist>
