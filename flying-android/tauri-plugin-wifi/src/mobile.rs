@@ -4,13 +4,16 @@ use std::{
     net::Ipv4Addr,
     num::NonZeroU64,
     os::fd::{AsFd, AsRawFd},
+    sync::Arc,
 };
 use tauri::{
     Runtime,
     plugin::{PluginApi, PluginHandle},
 };
 
-use crate::{Capabilities, Context, Error, PermissionState, Request, Result, SessionData};
+use crate::{
+    Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
+};
 
 const PLUGIN_IDENTIFIER: &str = "com.plugin.wifi";
 
@@ -36,17 +39,10 @@ struct PermissionResponse {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct ConnectArgs {
     id: String,
-    ssid: String,
-    password: String,
-}
-
-#[derive(Deserialize)]
-struct HotspotResponse {
-    ssid: String,
-    password: String,
+    #[serde(flatten)]
+    credentials: Credentials,
 }
 
 #[derive(Deserialize)]
@@ -104,21 +100,20 @@ impl<R: Runtime> AndroidWifi<R> {
     async fn start(&self, id: u64, request: Request) -> Result<SessionData> {
         match request {
             // A specifier is scoped to the request, not the process default network.
-            Request::Connect { ssid, password } => {
+            Request::Connect(credentials) => {
                 let args = ConnectArgs {
                     id: id.to_string(),
-                    ssid,
-                    password,
+                    credentials,
                 };
                 let connection = self.0.run_mobile_plugin_async("connect", args).await?;
-                Ok(SessionData::connection(connection))
+                Ok(SessionData::Connection(Arc::new(connection)))
             }
-            Request::Hotspot { .. } => {
-                let HotspotResponse { ssid, password } = self
+            Request::Hotspot => {
+                let credentials = self
                     .0
                     .run_mobile_plugin_async("hotspot", json!({ "id": id.to_string() }))
                     .await?;
-                Ok(SessionData::Hotspot { ssid, password })
+                Ok(SessionData::Hotspot(credentials))
             }
         }
     }
@@ -126,14 +121,6 @@ impl<R: Runtime> AndroidWifi<R> {
     pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
         if ctx.stopped() {
             return Err(Error::Cancelled);
-        }
-
-        let permission = ctx
-            .until_stopped(self.check_permissions())
-            .await
-            .ok_or(Error::Cancelled)??;
-        if permission != PermissionState::Granted {
-            return Err(Error::PermissionDenied);
         }
 
         let id = ctx.id;
