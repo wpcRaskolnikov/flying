@@ -580,11 +580,15 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private suspend fun Peripheral.disconnectSafely() = withContext(NonCancellable) {
-        try {
-            if (isConnected) disconnect()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to disconnect SimpleDroidBLE peer", e)
+    private suspend fun Peripheral.disconnectSafely() {
+        withContext<Unit>(NonCancellable) {
+            try {
+                if (isConnected) {
+                    disconnect()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to disconnect SimpleDroidBLE peer", e)
+            }
         }
     }
 
