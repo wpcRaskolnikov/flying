@@ -2,44 +2,45 @@ use crate::{Capabilities, Context, Credentials, Error, Request, Result, SessionD
 use std::{
     net::Ipv4Addr,
     ptr, slice,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Devices::WiFiDirect::{
         WiFiDirectAdvertisementPublisher as Publisher,
         WiFiDirectAdvertisementPublisherStatus as PublisherStatus,
+        WiFiDirectAdvertisementPublisherStatusChangedEventArgs as StatusChangedArgs,
+        WiFiDirectError,
     },
+    Foundation::TypedEventHandler,
     Security::Credentials::PasswordCredential,
     Win32::{
-        Foundation::{
-            E_ACCESSDENIED, E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_DEVICE_NOT_CONNECTED,
-            ERROR_INVALID_STATE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, HANDLE, REGDB_E_CLASSNOTREG,
-            WIN32_ERROR,
-        },
+        Foundation::{ERROR_INVALID_STATE, HANDLE, REGDB_E_CLASSNOTREG},
         NetworkManagement::{
             IpHelper::{
                 ConvertInterfaceGuidToLuid, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2,
             },
             WiFi::{
-                DOT11_AUTH_ALGO_RSNA_PSK, WLAN_API_VERSION_2_0, WLAN_CONNECTION_ATTRIBUTES,
-                WLAN_CONNECTION_MODE, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO,
-                WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
-                WlanOpenHandle, WlanQueryInterface, dot11_BSS_type_infrastructure,
-                wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
-                wlan_interface_state_connected, wlan_interface_state_disconnected,
-                wlan_intf_opcode_current_connection,
+                DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, WLAN_API_VERSION_2_0,
+                WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE, WLAN_CONNECTION_PARAMETERS,
+                WLAN_INTERFACE_INFO, WLAN_INTERFACE_STATE, WlanCloseHandle, WlanConnect,
+                WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+                WlanQueryInterface, dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
+                wlan_connection_mode_temporary_profile, wlan_interface_state_associating,
+                wlan_interface_state_authenticating, wlan_interface_state_connected,
+                wlan_interface_state_disconnected, wlan_interface_state_discovering,
+                wlan_interface_state_not_ready, wlan_intf_opcode_current_connection,
+                wlan_intf_opcode_interface_state,
             },
         },
         Networking::WinSock::AF_INET,
     },
-    core::{GUID, HSTRING, PCWSTR},
+    core::{GUID, HRESULT, HSTRING, PCWSTR},
 };
 
-const POLL: Duration = Duration::from_millis(250);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const HOTSPOT_TIMEOUT: Duration = Duration::from_secs(15);
+const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
@@ -70,13 +71,15 @@ pub(crate) async fn run(ctx: Context, request: Request) -> Result<()> {
         }
         match request {
             Request::Connect(credentials) => {
+                // Prefer a free radio over interrupting an active connection.
                 let interface = interfaces
                     .iter()
-                    .find(|i| {
+                    .filter(|i| {
                         i.isState == wlan_interface_state_connected
                             || i.isState == wlan_interface_state_disconnected
                     })
-                    .ok_or_else(|| Error::Platform("No Wi-Fi interface is ready".into()))?;
+                    .min_by_key(|i| i.isState != wlan_interface_state_disconnected)
+                    .ok_or(Error::Busy)?;
                 wlan.join(&ctx, interface.InterfaceGuid, credentials)
             }
             Request::Hotspot => Hotspot::run(&ctx),
@@ -94,7 +97,10 @@ impl Connection {
     fn matches(&self, current: &WLAN_CONNECTION_ATTRIBUTES) -> bool {
         let actual = &current.wlanAssociationAttributes.dot11Ssid;
         actual.ucSSID.get(..actual.uSSIDLength as usize) == Some(self.ssid.as_bytes())
-            && current.wlanSecurityAttributes.dot11AuthAlgorithm == DOT11_AUTH_ALGO_RSNA_PSK
+            && matches!(
+                current.wlanSecurityAttributes.dot11AuthAlgorithm,
+                DOT11_AUTH_ALGO_RSNA_PSK | DOT11_AUTH_ALGO_WPA3_SAE
+            )
     }
 
     fn is_active(&self, wlan: &Wlan) -> Result<bool> {
@@ -124,49 +130,46 @@ fn check_cancelled(ctx: &Context) -> Result<()> {
     }
 }
 
-fn wait_ready(ctx: &Context, timeout: Duration, ready: impl Fn() -> Result<bool>) -> Result<()> {
-    let deadline = Instant::now() + timeout;
+fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
+    while !remaining.is_zero() {
+        if ctx.is_cancelled() {
+            return true;
+        }
+        let step = remaining.min(ACTIVATION_POLL_INTERVAL);
+        thread::sleep(step);
+        remaining -= step;
+    }
+    ctx.is_cancelled()
+}
+
+fn wait_ready(ctx: &Context, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     loop {
         check_cancelled(ctx)?;
         if ready()? {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout);
-        }
-        thread::sleep(POLL);
+        thread::sleep(ACTIVATION_POLL_INTERVAL);
     }
 }
 
 fn maintain(ctx: &Context, data: SessionData, active: impl Fn() -> Result<bool>) -> Result<()> {
     check_cancelled(ctx)?;
     ctx.ready(data)?;
-    while !ctx.is_cancelled() {
-        thread::sleep(POLL);
-        if ctx.is_cancelled() {
-            break;
-        }
-        match active() {
-            Ok(true) => continue,
-            _ if ctx.is_cancelled() => break,
-            Ok(false) | Err(Error::NoAdapter) => return Err(Error::Lost),
-            Err(e) => return Err(e),
+    while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
+        if !active().unwrap_or(false) && !ctx.is_cancelled() {
+            return Err(Error::Lost);
         }
     }
     Ok(())
 }
 
 fn win32(code: u32, operation: &str) -> Result<()> {
-    match WIN32_ERROR(code) {
-        WIN32_ERROR(0) => Ok(()),
-        ERROR_ACCESS_DENIED => Err(Error::PermissionDenied),
-        ERROR_NOT_SUPPORTED => Err(Error::Unsupported),
-        ERROR_DEVICE_NOT_CONNECTED | ERROR_NOT_FOUND => Err(Error::NoAdapter),
-        _ => Err(Error::Platform(format!(
-            "{operation}: {}",
-            std::io::Error::from_raw_os_error(code as i32)
-        ))),
-    }
+    HRESULT::from_win32(code)
+        .ok()
+        .map_err(|error| match Error::from(error) {
+            Error::Platform(message) => Error::Platform(format!("{operation}: {message}")),
+            error => error,
+        })
 }
 
 struct Wlan(HANDLE);
@@ -197,6 +200,31 @@ impl Wlan {
             .to_vec();
             WlanFreeMemory(list.cast());
             Ok(items)
+        }
+    }
+
+    fn state(&self, guid: &GUID) -> Result<WLAN_INTERFACE_STATE> {
+        let mut data = ptr::null_mut();
+        let mut size = 0;
+        win32(
+            unsafe {
+                WlanQueryInterface(
+                    self.0,
+                    guid,
+                    wlan_intf_opcode_interface_state,
+                    None,
+                    &mut size,
+                    &mut data,
+                    None,
+                )
+            },
+            "WlanQueryInterface",
+        )?;
+        unsafe {
+            let value = (size as usize >= size_of::<WLAN_INTERFACE_STATE>())
+                .then(|| data.cast::<WLAN_INTERFACE_STATE>().read());
+            WlanFreeMemory(data);
+            value.ok_or_else(|| Error::Platform("Invalid WLAN interface state".into()))
         }
     }
 
@@ -250,15 +278,42 @@ impl Wlan {
             })
         };
         drop(password);
-        let connected = || connection.is_active(self);
-        wait_ready(ctx, CONNECT_TIMEOUT, connected)?;
+
         if let Some(join) = &mut guard {
+            let mut attempt_started = false;
+            wait_ready(ctx, || {
+                if connection.is_active(self)? {
+                    return Ok(true);
+                }
+                let state = self.state(&guid)?;
+                if matches!(
+                    state,
+                    wlan_interface_state_discovering
+                        | wlan_interface_state_associating
+                        | wlan_interface_state_authenticating
+                ) {
+                    attempt_started = true;
+                    return Ok(false);
+                }
+                if state == wlan_interface_state_not_ready {
+                    return Err(Error::Platform("Wi-Fi interface is not ready".into()));
+                }
+                if attempt_started
+                    && matches!(
+                        state,
+                        wlan_interface_state_disconnected | wlan_interface_state_connected
+                    )
+                {
+                    return Err(Error::Platform("Wi-Fi connection attempt failed".into()));
+                }
+                Ok(false)
+            })?;
             join.associated = true;
         }
         maintain(
             ctx,
             SessionData::Connection(Arc::clone(&connection)),
-            connected,
+            || connection.is_active(self),
         )
     }
 
@@ -372,16 +427,6 @@ fn gateway(guid: &GUID) -> Result<Option<Ipv4Addr>> {
     }
 }
 
-impl From<windows::core::Error> for Error {
-    fn from(error: windows::core::Error) -> Self {
-        match error.code() {
-            E_ACCESSDENIED => Self::PermissionDenied,
-            E_NOTIMPL | REGDB_E_CLASSNOTREG => Self::Unsupported,
-            _ => Self::Platform(format!("Wi-Fi Direct: {error}")),
-        }
-    }
-}
-
 struct Hotspot(Publisher);
 
 impl Drop for Hotspot {
@@ -392,7 +437,13 @@ impl Drop for Hotspot {
 
 impl Hotspot {
     fn start(ctx: &Context, credentials: &Credentials) -> Result<Self> {
-        let publisher = Publisher::new()?;
+        let publisher = Publisher::new().map_err(|error| {
+            if error.code() == REGDB_E_CLASSNOTREG {
+                Error::Unsupported
+            } else {
+                error.into()
+            }
+        })?;
         let advertisement = publisher.Advertisement()?;
         advertisement.SetIsAutonomousGroupOwnerEnabled(true)?;
         let legacy = advertisement.LegacySettings()?;
@@ -403,15 +454,35 @@ impl Hotspot {
         legacy.SetPassphrase(&credential)?;
 
         check_cancelled(ctx)?;
+        let reason = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&reason);
+        let token = publisher.StatusChanged(
+            &TypedEventHandler::<Publisher, StatusChangedArgs>::new(move |_, args| {
+                if let Some(args) = args.as_ref() {
+                    *captured.lock().unwrap() = Some(args.Error()?);
+                }
+                Ok(())
+            }),
+        )?;
+
         let hotspot = Self(publisher);
-        hotspot.0.Start()?;
-        wait_ready(ctx, HOTSPOT_TIMEOUT, || match hotspot.0.Status()? {
-            PublisherStatus::Started => Ok(true),
-            PublisherStatus::Created => Ok(false),
-            status => Err(Error::Platform(format!(
-                "Wi-Fi Direct failed to start: {status:?}"
-            ))),
-        })?;
+        let started = hotspot.0.Start().map_err(Error::from).and_then(|()| {
+            wait_ready(ctx, || match hotspot.0.Status()? {
+                PublisherStatus::Started => Ok(true),
+                PublisherStatus::Created => Ok(false),
+                status => match *reason.lock().unwrap() {
+                    Some(WiFiDirectError::ResourceInUse) => Err(Error::Busy),
+                    Some(WiFiDirectError::RadioNotAvailable) => {
+                        Err(Error::Platform("Wi-Fi radio is off or unavailable".into()))
+                    }
+                    _ => Err(Error::Platform(format!(
+                        "Wi-Fi Direct failed to start: {status:?}"
+                    ))),
+                },
+            })
+        });
+        let _ = hotspot.0.RemoveStatusChanged(token);
+        started?;
         Ok(hotspot)
     }
 

@@ -35,6 +35,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2 = "0.6"
 objc2-core-wlan = "0.3.2"
 objc2-foundation = "0.3.2"

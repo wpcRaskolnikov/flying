@@ -3,7 +3,7 @@
 
 use std::{
     net::Ipv4Addr,
-    process::Command,
+    process::{Command, Stdio},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -11,23 +11,34 @@ use std::{
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_location::{CLAuthorizationStatus, CLLocationManager};
-use objc2_core_wlan::{
-    CWErr, CWErrorDomain, CWInterface, CWNetwork, CWPHYMode, CWSecurity, CWWiFiClient,
-};
-use objc2_foundation::{NSBundle, NSError, NSPOSIXErrorDomain, NSString};
+use objc2_core_wlan::{CWInterface, CWNetwork, CWPHYMode, CWSecurity, CWWiFiClient};
+use objc2_foundation::{NSBundle, NSString};
 
 use crate::{
     Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
 };
 
-const POLL: Duration = Duration::from_millis(250);
+const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MONITOR_INTERVAL: Duration = Duration::from_secs(1);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(60);
-const ASSOCIATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(move || autoreleasepool(|_| f()))
         .await
         .map_err(|e| Error::Platform(format!("CoreWLAN worker failed: {e}")))?
+}
+
+fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
+    while !remaining.is_zero() {
+        if ctx.is_cancelled() {
+            return true;
+        }
+        let step = remaining.min(ACTIVATION_POLL_INTERVAL);
+        thread::sleep(step);
+        remaining -= step;
+    }
+    ctx.is_cancelled()
 }
 
 fn adapter() -> Option<Retained<CWInterface>> {
@@ -90,7 +101,7 @@ pub(crate) async fn permissions<R: tauri::Runtime>(
             return Ok(state);
         }
         ask = false;
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(ACTIVATION_POLL_INTERVAL).await;
     }
 }
 
@@ -115,72 +126,52 @@ pub(crate) async fn run(ctx: Context, request: Request) -> Result<()> {
     .await
 }
 
-fn platform_error(error: Retained<NSError>) -> Error {
-    let domain = error.domain();
-    let code = error.code();
-    if (&*domain == unsafe { CWErrorDomain } && code == CWErr::CWOperationNotPermittedErr.0)
-        || (&*domain == unsafe { NSPOSIXErrorDomain } && matches!(code, 1 | 13))
-    {
-        Error::PermissionDenied
-    } else {
-        Error::Platform(format!("CoreWLAN: {domain} ({code})"))
+fn supports_wpa2(network: &CWNetwork) -> bool {
+    unsafe {
+        network.supportsSecurity(CWSecurity::WPA2Personal)
+            || network.supportsSecurity(CWSecurity::WPA3Transition)
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Link {
-    ssid: String,
-    bssid: String,
-}
-
-fn current(interface: &CWInterface) -> Result<Option<Link>> {
+fn current_ssid(interface: &CWInterface) -> Result<Option<String>> {
     // Drain temporary Objective-C objects on every poll, not just at session end.
     autoreleasepool(|_| unsafe {
         if !interface.powerOn() {
             return Err(Error::Platform("Wi-Fi is off".into()));
         }
-        match (interface.ssid(), interface.bssid()) {
-            (Some(ssid), Some(bssid)) => Ok(Some(Link {
-                ssid: ssid.to_string(),
-                bssid: bssid.to_string(),
-            })),
-            (None, None) if interface.activePHYMode() == CWPHYMode::ModeNone => Ok(None),
-            _ => Err(Error::PermissionDenied),
+        if let Some(ssid) = interface.ssid() {
+            return Ok(Some(ssid.to_string()));
+        }
+        if interface.bssid().is_none() && interface.activePHYMode() == CWPHYMode::ModeNone {
+            Ok(None)
+        } else {
+            Err(Error::PermissionDenied)
         }
     })
 }
 
-fn scan(interface: &CWInterface, ssid: String) -> Result<(Retained<CWNetwork>, Link)> {
-    let name = NSString::from_str(&ssid);
+fn scan(interface: &CWInterface, ssid: &str) -> Result<Retained<CWNetwork>> {
+    let name = NSString::from_str(ssid);
     // SAFETY: CoreWLAN returns an immutable set of retained scan results.
-    let networks =
-        unsafe { interface.scanForNetworksWithName_error(Some(&name)) }.map_err(platform_error)?;
+    let networks = unsafe { interface.scanForNetworksWithName_error(Some(&name)) }?;
     let mut redacted = false;
-    let (network, bssid) = networks
+    networks
         .iter()
-        .filter_map(|network| unsafe {
-            let (Some(found), Some(bssid)) = (network.ssid(), network.bssid()) else {
+        .filter(|network| unsafe {
+            let Some(found) = network.ssid() else {
                 redacted = true;
-                return None;
+                return false;
             };
-            (found == name && network.supportsSecurity(CWSecurity::WPA2Personal))
-                .then_some((network, bssid))
+            found == name && supports_wpa2(network)
         })
-        .max_by_key(|(network, _)| unsafe { network.rssiValue() })
+        .max_by_key(|network| unsafe { network.rssiValue() })
         .ok_or_else(|| {
             if redacted {
                 Error::PermissionDenied
             } else {
                 Error::Platform("WPA2 network not found; check Wi-Fi and Location Services".into())
             }
-        })?;
-    Ok((
-        network,
-        Link {
-            ssid,
-            bssid: bssid.to_string(),
-        },
-    ))
+        })
 }
 
 fn gateway(name: &str) -> Result<Option<Ipv4Addr>> {
@@ -202,13 +193,13 @@ fn gateway(name: &str) -> Result<Option<Ipv4Addr>> {
 
 pub(crate) struct Connection {
     name: String,
-    target: Link,
+    ssid: String,
     query_after: Instant,
 }
 
 impl Connection {
     fn is_active(&self, interface: &CWInterface) -> Result<bool> {
-        Ok(current(interface)?.as_ref() == Some(&self.target))
+        Ok(current_ssid(interface)?.as_deref() == Some(self.ssid.as_str()))
     }
 
     pub(crate) async fn gateway_ip(self: &Arc<Self>) -> Result<Option<Ipv4Addr>> {
@@ -232,11 +223,17 @@ impl Connection {
     }
 }
 
+enum Rollback {
+    None,
+    Disconnect,
+    Restore(String),
+}
+
 // The CoreWLAN interface stays on the worker. Only the connection snapshot is shared.
 struct Session {
     interface: Retained<CWInterface>,
     connection: Arc<Connection>,
-    previous: Option<Link>,
+    rollback: Rollback,
 }
 
 impl Session {
@@ -249,8 +246,8 @@ impl Session {
         let name = unsafe { interface.interfaceName() }
             .ok_or(Error::NoAdapter)?
             .to_string();
-        let previous = current(&interface)?;
-        if let Some(link) = previous.as_ref().filter(|link| link.ssid == ssid) {
+        let previous = current_ssid(&interface)?;
+        if previous.as_deref() == Some(ssid.as_str()) {
             if !matches!(
                 unsafe { interface.security() },
                 CWSecurity::WPA2Personal | CWSecurity::WPA3Transition
@@ -259,30 +256,30 @@ impl Session {
                     "Current network is not WPA2 Personal".into(),
                 ));
             }
-            let target = Link {
-                ssid,
-                bssid: link.bssid.clone(),
-            };
             return Ok(Self {
                 interface,
                 connection: Arc::new(Connection {
                     name,
-                    target,
+                    ssid,
                     query_after: Instant::now(),
                 }),
-                previous,
+                rollback: Rollback::None,
             });
         }
 
-        let scanned = scan(&interface, ssid);
+        let scanned = scan(&interface, &ssid);
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let (network, target) = scanned?;
+        let network = scanned?;
         // A directed scan can take several seconds. Don't undo a concurrent switch.
-        if current(&interface)? != previous {
-            return Err(Error::Lost);
+        if current_ssid(&interface)? != previous {
+            return Err(Error::Busy);
         }
+        let rollback = match previous {
+            Some(previous) => Rollback::Restore(previous),
+            None => Rollback::Disconnect,
+        };
         // SAFETY: The scan result and password live through the synchronous call.
         let joined = unsafe {
             interface
@@ -293,37 +290,37 @@ impl Session {
             interface,
             connection: Arc::new(Connection {
                 name,
-                target,
+                ssid,
                 // Let configd invalidate the old DHCP lease without delaying connect().
-                query_after: Instant::now() + POLL,
+                query_after: Instant::now() + ACTIVATION_POLL_INTERVAL,
             }),
-            previous,
+            rollback,
         };
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        joined.map_err(platform_error)?;
+        joined?;
         Ok(session)
     }
 
     fn serve(&self, ctx: &Context) -> Result<()> {
-        let deadline = Instant::now() + ASSOCIATION_TIMEOUT;
         loop {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match current(&self.interface)? {
-                Some(link) if link == self.connection.target => break,
-                None if Instant::now() < deadline => thread::sleep(POLL),
-                _ => return Err(Error::Lost),
+            match self.connection.is_active(&self.interface) {
+                Ok(true) => break,
+                Ok(false) | Err(Error::PermissionDenied) => {
+                    thread::sleep(ACTIVATION_POLL_INTERVAL);
+                }
+                Err(error) => return Err(error),
             }
         }
         ctx.ready(SessionData::Connection(Arc::clone(&self.connection)))?;
-        while !ctx.is_cancelled() {
+        while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
             if !self.is_active() && !ctx.is_cancelled() {
                 return Err(Error::Lost);
             }
-            thread::sleep(POLL);
         }
         Ok(())
     }
@@ -333,18 +330,40 @@ impl Session {
     }
 }
 
+fn restore_network(interface: &str, ssid: &str) {
+    let Ok(mut child) = Command::new("/usr/sbin/networksetup")
+        .args(["-setairportnetwork", interface, ssid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         // Never disconnect a pre-existing association or undo a user-initiated switch.
-        if self.previous.as_ref() == Some(&self.connection.target) || !self.is_active() {
+        if matches!(self.rollback, Rollback::None) || !self.is_active() {
             return;
         }
-        if let Some(previous) = &self.previous {
+        if let Rollback::Restore(previous) = &self.rollback {
             // Let macOS use saved credentials if available. CoreWLAN requires an
             // explicit passphrase for WPA2; don't read the user's Keychain here.
-            let _ = Command::new("/usr/sbin/networksetup")
-                .args(["-setairportnetwork", &self.connection.name, &previous.ssid])
-                .output();
+            restore_network(&self.connection.name, previous);
             if !self.is_active() {
                 return;
             }

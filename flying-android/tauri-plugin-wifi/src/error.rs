@@ -6,6 +6,21 @@ use tauri::plugin::mobile::PluginInvokeError;
 #[cfg(target_os = "linux")]
 use nmrs::{ConnectionError, raw::zbus};
 
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2_core_wlan::{CWErr, CWErrorDomain};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSError, NSPOSIXErrorDomain};
+
+#[cfg(target_os = "windows")]
+use windows::{
+    Win32::Foundation::{
+        E_ACCESSDENIED, E_NOTIMPL, ERROR_BUSY, ERROR_NOT_SUPPORTED, ERROR_TIMEOUT,
+    },
+    core::HRESULT,
+};
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -17,13 +32,13 @@ pub enum Error {
     NoAdapter,
     #[error("Wi-Fi access denied")]
     PermissionDenied,
-    #[error("Requested Wi-Fi resource or interface is already in use or cleaning up")]
+    #[error("Wi-Fi resource is busy")]
     Busy,
     #[error("Invalid Wi-Fi options: {0}")]
     Invalid(&'static str),
     #[error("Wi-Fi operation cancelled")]
     Cancelled,
-    #[error("Wi-Fi setup timed out")]
+    #[error("Wi-Fi operation timed out")]
     Timeout,
     #[error("Wi-Fi session lost")]
     Lost,
@@ -106,6 +121,48 @@ impl From<ConnectionError> for Error {
             },
             ConnectionError::NoWifiDevice => Self::NoAdapter,
             ConnectionError::Timeout | ConnectionError::SupplicantTimeout => Self::Timeout,
+            _ => Self::Platform(error.to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<Retained<NSError>> for Error {
+    fn from(error: Retained<NSError>) -> Self {
+        let domain = error.domain();
+        let code = error.code();
+        if &*domain == unsafe { CWErrorDomain } {
+            match CWErr(code) {
+                CWErr::CWOperationNotPermittedErr => return Self::PermissionDenied,
+                CWErr::CWNotSupportedErr => return Self::Unsupported,
+                CWErr::CWTimeoutErr | CWErr::CWSupplicantTimeoutErr => return Self::Timeout,
+                _ => {}
+            }
+        } else if &*domain == unsafe { NSPOSIXErrorDomain } {
+            match i32::try_from(code) {
+                Ok(libc::EPERM | libc::EACCES) => return Self::PermissionDenied,
+                Ok(libc::EBUSY) => return Self::Busy,
+                Ok(libc::ENOTSUP | libc::EOPNOTSUPP) => return Self::Unsupported,
+                Ok(libc::ETIMEDOUT) => return Self::Timeout,
+                _ => {}
+            }
+        }
+        Self::Platform(format!("CoreWLAN: {domain} ({code}): {error}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<windows::core::Error> for Error {
+    fn from(error: windows::core::Error) -> Self {
+        const BUSY: HRESULT = HRESULT::from_win32(ERROR_BUSY.0);
+        const NOT_SUPPORTED: HRESULT = HRESULT::from_win32(ERROR_NOT_SUPPORTED.0);
+        const TIMEOUT: HRESULT = HRESULT::from_win32(ERROR_TIMEOUT.0);
+
+        match error.code() {
+            E_ACCESSDENIED => Self::PermissionDenied,
+            BUSY => Self::Busy,
+            E_NOTIMPL | NOT_SUPPORTED => Self::Unsupported,
+            TIMEOUT => Self::Timeout,
             _ => Self::Platform(error.to_string()),
         }
     }
