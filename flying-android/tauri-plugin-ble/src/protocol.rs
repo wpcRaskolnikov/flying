@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::{DeviceKind, Error, Result};
 
 /// Fixed 128-bit GATT Service UUID advertised by all Flying Nearby devices.
@@ -143,11 +145,15 @@ pub fn decode_complete_frame(bytes: &[u8]) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+// CoreBluetooth does not report disconnects for clients that only write and read.
+const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Incrementally reassembles `[total_len: u16 LE][utf8_payload...]` chunks.
 #[derive(Debug, Default)]
 pub struct FrameAssembler {
     buf: Vec<u8>,
     expected_len: Option<usize>,
+    last_chunk: Option<Instant>,
 }
 
 impl FrameAssembler {
@@ -158,12 +164,24 @@ impl FrameAssembler {
     pub fn reset(&mut self) {
         self.buf.clear();
         self.expected_len = None;
+        self.last_chunk = None;
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Option<String>> {
+        self.push_at(chunk, Instant::now())
+    }
+
+    fn push_at(&mut self, chunk: &[u8], now: Instant) -> Result<Option<String>> {
         if chunk.is_empty() {
             return Ok(None);
         }
+        if self
+            .last_chunk
+            .is_some_and(|last| now.duration_since(last) >= FRAME_IDLE_TIMEOUT)
+        {
+            self.reset();
+        }
+        self.last_chunk = Some(now);
         self.buf.extend_from_slice(chunk);
 
         if self.expected_len.is_none() {
@@ -204,6 +222,32 @@ mod tests {
         assert_eq!(encoded.len(), 6);
         let decoded = decode_manufacturer_data(&encoded).unwrap();
         assert_eq!(decoded, ("a1b2c3d4".to_string(), DeviceKind::Desktop));
+    }
+
+    #[test]
+    fn expires_partial_header_and_body_after_idle_gap() {
+        let now = Instant::now();
+        let next = encode_frame(b"next").unwrap();
+        for partial in [&[10u8][..], &[10, 0, 1][..]] {
+            let mut asm = FrameAssembler::new();
+            assert_eq!(asm.push_at(partial, now).unwrap(), None);
+            let result = asm.push_at(&next, now + FRAME_IDLE_TIMEOUT).unwrap();
+            assert_eq!(result.as_deref(), Some("next"));
+        }
+    }
+
+    #[test]
+    fn progress_refreshes_frame_idle_deadline() {
+        let now = Instant::now();
+        let mut asm = FrameAssembler::new();
+        let frame = encode_frame(b"test").unwrap();
+        let mut result = None;
+        for (i, chunk) in frame.chunks(2).enumerate() {
+            result = asm
+                .push_at(chunk, now + Duration::from_secs(i as u64 * 4))
+                .unwrap();
+        }
+        assert_eq!(result.as_deref(), Some("test"));
     }
 
     #[test]

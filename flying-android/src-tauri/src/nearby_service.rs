@@ -66,12 +66,14 @@ impl NearbyService {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{init, request_notifications};
+pub use android::{
+    BackgroundStatus, background_status, init, open_background_settings, request_notifications,
+};
 
 #[cfg(target_os = "android")]
 mod android {
     use super::NearbyService;
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
     use serde_json::json;
     use tauri::{
         AppHandle, Manager, Wry,
@@ -81,6 +83,41 @@ mod android {
     use tracing::warn;
 
     struct Bridge(PluginHandle<Wry>);
+
+    #[derive(Debug, Clone, Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct BackgroundStatus {
+        manufacturer: String,
+        ignoring_battery_optimizations: Option<bool>,
+        background_restricted: Option<bool>,
+    }
+
+    pub async fn background_status(app: &AppHandle) -> Option<BackgroundStatus> {
+        let bridge = app.state::<Bridge>();
+        let query = bridge
+            .0
+            .run_mobile_plugin_async("backgroundStatus", json!({}));
+        // This advisory check must not hold up Nearby if the Activity stops responding.
+        match tokio::time::timeout(std::time::Duration::from_secs(1), query).await {
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(e)) => {
+                warn!("Could not read Nearby background status: {e}");
+                None
+            }
+            Err(_) => {
+                warn!("Timed out reading Nearby background status");
+                None
+            }
+        }
+    }
+
+    pub async fn open_background_settings(app: &AppHandle) -> Result<(), String> {
+        app.state::<Bridge>()
+            .0
+            .run_mobile_plugin_async("openBackgroundSettings", json!({}))
+            .await
+            .map_err(|e| e.to_string())
+    }
 
     #[derive(Deserialize)]
     #[serde(

@@ -1,27 +1,19 @@
 package com.plugin.ble
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.bluetooth.BluetoothStatusCodes
-import android.bluetooth.le.BluetoothLeScanner
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
-import android.os.ParcelUuid
+import android.content.Intent
+import android.content.IntentFilter
+
+import android.os.SystemClock
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -31,23 +23,27 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.simpleble.android.Adapter
 import org.simpleble.android.BluetoothUUID
 import org.simpleble.android.LocalCharacteristic
 import org.simpleble.android.LocalCharacteristicCapability
 import org.simpleble.android.LocalPeripheral
-import java.util.UUID
+import org.simpleble.android.Peripheral
+import org.simpleble.android.SimpleDroidBle
 import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
@@ -82,7 +78,7 @@ private data class PeerRecord(
     val deviceKind: String,
     val bleAddress: String,
     val rssi: Int,
-    val device: BluetoothDevice
+    val peripheral: Peripheral
 ) {
     fun toJsObject(): JSObject = JSObject().apply {
         put("deviceId", deviceId)
@@ -90,225 +86,6 @@ private data class PeerRecord(
         put("deviceKind", deviceKind)
         put("bleAddress", bleAddress)
         put("rssi", rssi)
-    }
-}
-
-/**
- * Lightweight, strictly serialized native Android GATT Central client for WriteRequest + Read.
- * Avoids SimpleDroidBLE's low-power scanner and ensures TRANSPORT_LE + MTU 517 negotiation.
- */
-@SuppressLint("MissingPermission")
-private class AndroidGattClient(
-    private val context: Context,
-    private val device: BluetoothDevice
-) {
-    private val opMutex = Mutex()
-    private var gatt: BluetoothGatt? = null
-    @Volatile
-    var isConnected: Boolean = false
-        private set
-    @Volatile
-    var mtu: Int = 23
-        private set
-
-    private val connectDeferred = CompletableDeferred<Unit>()
-    @Volatile
-    private var pendingWrite: CompletableDeferred<Unit>? = null
-    @Volatile
-    private var pendingRead: CompletableDeferred<ByteArray>? = null
-
-    private val callback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                isConnected = true
-                if (!g.requestMtu(517)) {
-                    g.discoverServices()
-                }
-            } else {
-                isConnected = false
-                val err = IllegalStateException("BLE GATT disconnected (status=$status, state=$newState)")
-                if (!connectDeferred.isCompleted) {
-                    connectDeferred.completeExceptionally(err)
-                }
-                pendingWrite?.completeExceptionally(err)
-                pendingRead?.completeExceptionally(err)
-                try {
-                    g.close()
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS && newMtu >= 23) {
-                mtu = newMtu
-            }
-            if (!connectDeferred.isCompleted) {
-                g.discoverServices()
-            }
-        }
-
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                connectDeferred.complete(Unit)
-            } else {
-                connectDeferred.completeExceptionally(
-                    IllegalStateException("GATT service discovery failed (status=$status)")
-                )
-            }
-        }
-
-        override fun onCharacteristicWrite(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
-            val deferred = pendingWrite
-            pendingWrite = null
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                deferred?.complete(Unit)
-            } else {
-                deferred?.completeExceptionally(
-                    IllegalStateException("GATT write failed (status=$status)")
-                )
-            }
-        }
-
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int
-        ) {
-            val deferred = pendingRead
-            pendingRead = null
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                deferred?.complete(value.copyOf())
-            } else {
-                deferred?.completeExceptionally(
-                    IllegalStateException("GATT read failed (status=$status)")
-                )
-            }
-        }
-
-        @Deprecated("Deprecated in Android 13; kept for Android 12 (API 31-32)")
-        @Suppress("DEPRECATION")
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            status: Int
-        ) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
-            val deferred = pendingRead
-            pendingRead = null
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                deferred?.complete(characteristic.value?.copyOf() ?: ByteArray(0))
-            } else {
-                deferred?.completeExceptionally(
-                    IllegalStateException("GATT read failed (status=$status)")
-                )
-            }
-        }
-    }
-
-    suspend fun connect(timeoutMs: Long = 12_000L) {
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-            ?: throw IllegalStateException("connectGatt returned null")
-        withTimeout(timeoutMs) {
-            connectDeferred.await()
-        }
-    }
-
-    suspend fun writeRequest(serviceUuid: UUID, charUuid: UUID, data: ByteArray) {
-        opMutex.withLock {
-            val g = gatt ?: throw IllegalStateException("GATT not connected")
-            if (!isConnected) throw IllegalStateException("GATT not connected")
-            val ch = g.getService(serviceUuid)?.getCharacteristic(charUuid)
-                ?: throw IllegalStateException("GATT characteristic not found: $charUuid")
-
-            val deferred = CompletableDeferred<Unit>()
-            pendingWrite = deferred
-
-            val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeCharacteristic(
-                    ch,
-                    data,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                ) == BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                @Suppress("DEPRECATION")
-                ch.value = data
-                @Suppress("DEPRECATION")
-                g.writeCharacteristic(ch)
-            }
-
-            if (!initiated) {
-                pendingWrite = null
-                throw IllegalStateException("Failed to initiate GATT write on $charUuid")
-            }
-
-            try {
-                withTimeout(5_000L) {
-                    deferred.await()
-                }
-            } finally {
-                if (pendingWrite === deferred) {
-                    pendingWrite = null
-                }
-            }
-        }
-    }
-
-    suspend fun read(serviceUuid: UUID, charUuid: UUID): ByteArray {
-        return opMutex.withLock {
-            val g = gatt ?: throw IllegalStateException("GATT not connected")
-            if (!isConnected) throw IllegalStateException("GATT not connected")
-            val ch = g.getService(serviceUuid)?.getCharacteristic(charUuid)
-                ?: throw IllegalStateException("GATT characteristic not found: $charUuid")
-
-            val deferred = CompletableDeferred<ByteArray>()
-            pendingRead = deferred
-
-            if (!g.readCharacteristic(ch)) {
-                pendingRead = null
-                throw IllegalStateException("Failed to initiate GATT read on $charUuid")
-            }
-
-            try {
-                withTimeout(5_000L) {
-                    deferred.await()
-                }
-            } finally {
-                if (pendingRead === deferred) {
-                    pendingRead = null
-                }
-            }
-        }
-    }
-
-    fun close() {
-        isConnected = false
-        val g = gatt
-        gatt = null
-        try {
-            g?.disconnect()
-        } catch (_: Exception) {
-        }
-        try {
-            g?.close()
-        } catch (_: Exception) {
-        }
-    }
-}
-
-private class ActiveCentralSession(
-    val client: AndroidGattClient,
-    val chunkSize: Int
-) {
-    fun close() {
-        client.close()
     }
 }
 
@@ -329,64 +106,126 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         private const val TAG = "BlePlugin"
         private const val DEFAULT_SIGNAL_TIMEOUT_MS = 65_000L
         private const val RESPONSE_POLL_INTERVAL_MS = 200L
-        private val SERVICE_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_SERVICE_UUID)
-        private val WRITE_CHAR_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
-        private val READ_CHAR_JAVA_UUID = UUID.fromString(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
-        private val REQUIRED_BLE_PERMISSIONS = arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_ADVERTISE
-        )
+
+        private val serviceUuid = BluetoothUUID(BleProtocol.FLYING_SERVICE_UUID)
+        private val writeCharUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
+        private val readCharUuid = BluetoothUUID(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
-    private val sessionsMutex = Mutex()
+    private val sendingPeers = ConcurrentHashMap.newKeySet<String>()
 
-    private var localPeripheral: LocalPeripheral? = null
+    @Volatile private var localPeripheral: LocalPeripheral? = null
     private var signalChar: LocalCharacteristic? = null
     private var responseChar: LocalCharacteristic? = null
     private var serverJobs: MutableList<Job> = mutableListOf()
     private var localDeviceId: String = ""
 
-    // Native Android low-latency hardware-filtered BLE scanner
-    private var nativeScanner: BluetoothLeScanner? = null
-    @Volatile
-    private var scanningActive: Boolean = false
+    @Volatile private var visible = false
+    private var adapter: Adapter? = null
+    private val scanJobs = mutableListOf<Job>()
+    private var pendingConnections = 0
+    private val scanPolicy = BleScanPolicy()
+    private var delayedScan: Job? = null
+    private var healthCheck: Job? = null
+    private var adapterInvalidated = false
+    private val connectedClients = mutableSetOf<String>()
 
     private val discoveredPeers = ConcurrentHashMap<String, PeerRecord>()
-    private val activeSessions = mutableMapOf<String, ActiveCentralSession>()
+    private val activeSessions = mutableMapOf<String, Peripheral>()
     private val inboundAssembler = FrameAssembler()
     @Volatile
     private var responsePayload: ByteArray = ByteArray(0)
 
-    private val nativeScanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult?) {
-            if (result != null) {
-                handleNativeScanResult(result)
+    private val adapterReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> scheduleHealthCheck()
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (state != BluetoothAdapter.STATE_TURNING_ON) scheduleHealthCheck(invalidated = true)
+                }
             }
         }
+    }
 
-        override fun onBatchScanResults(results: MutableList<ScanResult>?) {
-            results?.forEach { handleNativeScanResult(it) }
-        }
-
-        override fun onScanFailed(errorCode: Int) {
-            Log.e(TAG, "Android native BLE scan failed with errorCode=$errorCode")
-            scanningActive = false
+    init {
+        // Bluetooth broadcasts can originate from a privileged process outside the system UID.
+        ContextCompat.registerReceiver(
+            activity.applicationContext, adapterReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply { addAction(Intent.ACTION_SCREEN_ON) },
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        // An observer also receives ON_START when Tauri loads the plugin after the Activity is visible.
+        activity.runOnUiThread {
+            (activity as AppCompatActivity).lifecycle.addObserver(LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> visible = true
+                    Lifecycle.Event.ON_STOP -> visible = false
+                    else -> return@LifecycleEventObserver
+                }
+                if (visible) scheduleHealthCheck()
+                scope.launch {
+                    lifecycleMutex.withLock {
+                        if (!visible) scanPolicy.resetFailures()
+                        updateScanLocked()
+                    }
+                }
+            })
         }
     }
 
-    private fun hasAllBlePermissions(): Boolean {
-        return REQUIRED_BLE_PERMISSIONS.all { perm ->
-            ContextCompat.checkSelfPermission(activity, perm) == PackageManager.PERMISSION_GRANTED
+    // A Bluetooth service restart invalidates GATT handles even if SimpleBLE still reports started.
+    // Coalesce power transitions and give advertising time to resume after a client disconnects.
+    private fun scheduleHealthCheck(invalidated: Boolean = false) {
+        scope.launch {
+            lifecycleMutex.withLock {
+                if (invalidated) {
+                    adapterInvalidated = true
+                    stopScanLocked()
+                }
+                healthCheck?.cancel()
+                healthCheck = scope.launch {
+                    delay(750)
+                    lifecycleMutex.withLock {
+                        healthCheck = null
+                        if (peripheralHealthyLocked()) {
+                            updateScanLocked()
+                        } else if (localPeripheral != null || (hasAllBlePermissions() && isBluetoothAdapterEnabled())) {
+                            // Rust owns the saved configuration, user opt-out and transfer lock.
+                            trigger("recovery-needed", JSObject())
+                        }
+                    }
+                }
+            }
         }
     }
+
+    private fun peripheralHealthyLocked(): Boolean {
+        val peripheral = localPeripheral ?: return false
+        if (adapterInvalidated || !hasAllBlePermissions() || !isBluetoothAdapterEnabled()) return false
+        return try {
+            peripheral.isStarted && (connectedClients.isNotEmpty() || peripheral.isAdvertising)
+        } catch (e: Exception) {
+            Log.w(TAG, "BLE peripheral health check failed", e)
+            false
+        }
+    }
+
+    @Command
+    fun peripheralHealthy(invoke: Invoke) {
+        scope.launch {
+            invoke.resolveObject(lifecycleMutex.withLock { peripheralHealthyLocked() })
+        }
+    }
+
+    private fun hasAllBlePermissions(): Boolean =
+        SimpleDroidBle.hasPermissions(activity) && SimpleDroidBle.hasPeripheralPermissions(activity)
 
     private fun isBluetoothAdapterEnabled(): Boolean {
         return try {
-            val manager = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            manager?.adapter?.isEnabled == true
+            Adapter.isBluetoothEnabled()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to query Bluetooth enabled state: ${e.message}")
             false
@@ -402,42 +241,62 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startNativeScan() {
-        val btManager = activity.applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val scanner = btManager?.adapter?.bluetoothLeScanner
-            ?: throw IllegalStateException("BluetoothLeScanner is unavailable")
-
-        val filter = ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(SERVICE_JAVA_UUID))
-            .build()
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-            .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
-            .build()
-
-        scanner.startScan(listOf(filter), settings, nativeScanCallback)
-        nativeScanner = scanner
-        scanningActive = true
-        Log.i(TAG, "Started native Android BLE scan (SCAN_MODE_LOW_LATENCY + ServiceUUID filter)")
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun stopNativeScan() {
-        val scanner = nativeScanner
-        if (scanner != null && scanningActive) {
-            try {
-                if (isBluetoothAdapterEnabled()) {
-                    scanner.stopScan(nativeScanCallback)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to stop native BLE scan: ${e.message}")
+    private fun scheduleScanLocked(waitMs: Long) {
+        delayedScan = scope.launch {
+            delay(waitMs)
+            lifecycleMutex.withLock {
+                delayedScan = null
+                updateScanLocked()
             }
         }
-        scanningActive = false
+    }
+
+    // Only central discovery follows Activity visibility. Advertising and GATT stay available.
+    private fun updateScanLocked() {
+        val scanner = adapter
+        if (!visible || adapterInvalidated || scanner == null || pendingConnections > 0) {
+            stopScanLocked()
+            return
+        }
+        if (scanJobs.isNotEmpty() || delayedScan != null || !hasAllBlePermissions() || !isBluetoothAdapterEnabled()) return
+
+        val waitMs = scanPolicy.reserve(SystemClock.elapsedRealtime()) ?: return
+        if (waitMs > 0) {
+            scheduleScanLocked(waitMs)
+            return
+        }
+        try {
+            // Neither SharedFlow replays results. Subscribe before starting the scanner.
+            for (events in listOf(scanner.onScanFound, scanner.onScanUpdated)) {
+                scanJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    events.collect { peripheral ->
+                        lifecycleMutex.withLock {
+                            if (isActive && visible) handleScanResult(peripheral)
+                        }
+                    }
+                }
+            }
+            scanner.scanStart()
+            Log.i(TAG, "Started SimpleDroidBLE scan")
+        } catch (e: Exception) {
+            stopScanLocked()
+            Log.w(TAG, "Failed to start SimpleDroidBLE scan", e)
+            scanPolicy.failed(SystemClock.elapsedRealtime(), retryable = e !is SecurityException)
+            updateScanLocked()
+        }
+    }
+
+    private fun stopScanLocked() {
+        delayedScan?.cancel()
+        delayedScan = null
+        if (scanJobs.isEmpty()) return
+        scanJobs.forEach { it.cancel() }
+        scanJobs.clear()
+        try {
+            adapter?.scanStop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to stop SimpleDroidBLE scan", e)
+        }
     }
 
     @Command
@@ -481,9 +340,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                         ?: throw IllegalStateException("No Bluetooth adapter available on this device")
 
                     localDeviceId = args.deviceId.lowercase()
-                    val serviceUuid = BluetoothUUID(BleProtocol.FLYING_SERVICE_UUID)
-                    val writeCharUuid = BluetoothUUID(BleProtocol.FLYING_SIGNAL_CHAR_UUID)
-                    val readCharUuid = BluetoothUUID(BleProtocol.FLYING_RESPONSE_CHAR_UUID)
+
 
                     val lp = btAdapter.createLocalPeripheral(activity.applicationContext)
                     lp.addAdvertisedService(serviceUuid)
@@ -505,9 +362,10 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     inboundAssembler.reset()
                     responsePayload = ByteArray(0)
 
-                    readChar.setReadHandler { responsePayload }
+                    readChar.setReadHandler { if (localPeripheral === lp) responsePayload else ByteArray(0) }
 
                     writeChar.setWriteHandler { bytes ->
+                        if (localPeripheral !== lp) return@setWriteHandler
                         try {
                             val completed = inboundAssembler.push(bytes)
                             if (completed != null) {
@@ -524,25 +382,37 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                         }
                     }
 
-                    val clientConnectJob = scope.launch {
-                        lp.onClientConnected.collect {
-                            responsePayload = ByteArray(0)
-                        }
-                    }
-                    val clientDisconnectJob = scope.launch {
-                        lp.onClientDisconnected.collect {
-                            inboundAssembler.reset()
-                            responsePayload = ByteArray(0)
-                        }
-                    }
-
-                    lp.start()
-                    startNativeScan()
-
                     localPeripheral = lp
+                    serverJobs.add(scope.launch {
+                        lp.onClientConnected.collect { address ->
+                            lifecycleMutex.withLock {
+                                if (localPeripheral === lp) connectedClients.add(address.toString())
+                            }
+                        }
+                    })
+                    serverJobs.add(scope.launch {
+                        lp.onClientDisconnected.collect { address ->
+                            lifecycleMutex.withLock {
+                                if (localPeripheral === lp) {
+                                    connectedClients.remove(address.toString())
+                                    inboundAssembler.reset()
+                                    responsePayload = ByteArray(0)
+                                    scheduleHealthCheck()
+                                }
+                            }
+                        }
+                    })
+                    try {
+                        lp.start()
+                    } catch (e: Throwable) {
+                        stopPeripheralLocked()
+                        throw e
+                    }
+                    adapter = btAdapter
+                    adapterInvalidated = false
                     signalChar = writeChar
                     responseChar = readChar
-                    serverJobs = mutableListOf(clientConnectJob, clientDisconnectJob)
+                    updateScanLocked()
                 }
 
                 invoke.resolve(JSObject())
@@ -608,8 +478,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         scope.launch {
             try {
                 val key = normalizeAddress(args.bleAddress)
-                val session = sessionsMutex.withLock { activeSessions.remove(key) }
-                session?.close()
+                val session = lifecycleMutex.withLock { activeSessions.remove(key) }
+                session?.disconnectSafely()
                 invoke.resolve(JSObject())
             } catch (e: Exception) {
                 invoke.reject("Failed to disconnect BLE peer: ${e.message}")
@@ -621,34 +491,43 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     fun sendSignal(invoke: Invoke) {
         val args = invoke.parseArgs(SendSignalArgs::class.java)
         scope.launch {
-            val key = normalizeAddress(args.bleAddress)
-            val timeoutMs = args.timeoutMs ?: DEFAULT_SIGNAL_TIMEOUT_MS
-            val keepAlive = args.keepAlive ?: false
-            val waitForResponse = args.waitForResponse ?: true
-
-            var session: ActiveCentralSession? = null
             try {
-                val existing = sessionsMutex.withLock { activeSessions.remove(key) }
-                if (existing != null && existing.client.isConnected) {
-                    session = existing
-                } else {
-                    existing?.close()
-                    val record = discoveredPeers[key]
-                        ?: throw IllegalArgumentException("BLE peer not found: ${args.bleAddress}")
-                    session = openCentralSession(record.device)
-                }
+                val response = exchangeSignal(args)
+                invoke.resolve(JSObject().apply { put("payload", response) })
+            } catch (e: Exception) {
+                Log.e(TAG, "BLE sendSignal failed for ${args.bleAddress}", e)
+                invoke.reject("BLE sendSignal failed: ${e.message}")
+            }
+        }
+    }
 
-                val active = session!!
+    private suspend fun exchangeSignal(args: SendSignalArgs): String {
+        val key = normalizeAddress(args.bleAddress)
+        val timeoutMs = args.timeoutMs ?: DEFAULT_SIGNAL_TIMEOUT_MS
+        val keepAlive = args.keepAlive ?: false
+        val waitForResponse = args.waitForResponse ?: true
+
+        // SimpleDroidBLE caches a single GATT handle per peer, including across scan updates.
+        check(sendingPeers.add(key)) { "A BLE signal is already in progress for ${args.bleAddress}" }
+        try {
+            val peripheral = lifecycleMutex.withLock {
+                activeSessions.remove(key) ?: discoveredPeers[key]?.peripheral
+                    ?: throw IllegalArgumentException("BLE peer not found: ${args.bleAddress}")
+            }
+            var retained = false
+            try {
+                if (!peripheral.isConnected) connectPeripheral(peripheral)
                 val framed = BleProtocol.encodeFrame(args.payload)
-                val chunks = BleProtocol.chunkBytes(framed, active.chunkSize)
+                val chunkSize = BleProtocol.writeChunkSize(peripheral.mtu)
+                val chunks = BleProtocol.chunkBytes(framed, chunkSize)
 
                 val tWrite = System.currentTimeMillis()
                 for (chunk in chunks) {
-                    active.client.writeRequest(SERVICE_JAVA_UUID, WRITE_CHAR_JAVA_UUID, chunk)
+                    withTimeout(5_000L) { peripheral.writeRequest(serviceUuid, writeCharUuid, chunk) }
                 }
                 Log.i(
                     TAG,
-                    "Wrote ${framed.size}B in ${chunks.size} chunk(s) (${active.chunkSize}B/chunk) in ${System.currentTimeMillis() - tWrite}ms"
+                    "Wrote ${framed.size}B in ${chunks.size} chunk(s) (${chunkSize}B/chunk) in ${System.currentTimeMillis() - tWrite}ms"
                 )
 
                 val responseStr = if (!waitForResponse) {
@@ -657,10 +536,10 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     withTimeout(timeoutMs) {
                         var completed: String? = null
                         while (completed == null) {
-                            if (!active.client.isConnected) {
+                            if (!peripheral.isConnected) {
                                 throw IllegalStateException("BLE peripheral disconnected while waiting for response")
                             }
-                            val raw = active.client.read(SERVICE_JAVA_UUID, READ_CHAR_JAVA_UUID)
+                            val raw = withTimeout(5_000L) { peripheral.read(serviceUuid, readCharUuid) }
                             completed = BleProtocol.decodeCompleteFrame(raw)
                             if (completed == null) {
                                 delay(RESPONSE_POLL_INTERVAL_MS)
@@ -671,151 +550,115 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 }
 
                 if (keepAlive) {
-                    sessionsMutex.withLock { activeSessions[key] = active }
-                } else {
-                    active.close()
+                    lifecycleMutex.withLock {
+                        if (discoveredPeers[key]?.peripheral === peripheral && !adapterInvalidated) {
+                            activeSessions[key] = peripheral
+                            retained = true
+                        }
+                    }
                 }
-
-                val ret = JSObject().apply {
-                    put("payload", responseStr)
-                }
-                invoke.resolve(ret)
-            } catch (e: Exception) {
-                session?.close()
-                Log.e(TAG, "BLE sendSignal failed for ${args.bleAddress}", e)
-                invoke.reject("BLE sendSignal failed: ${e.message}")
+                return responseStr
+            } finally {
+                if (!retained) peripheral.disconnectSafely()
             }
+        } finally {
+            sendingPeers.remove(key)
         }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
         super.onDestroy(activity)
+        if (activity !== this.activity) return
+        activity.applicationContext.unregisterReceiver(adapterReceiver)
+        visible = false
         scope.launch {
-            stopInternal()
+            try {
+                stopInternal()
+            } finally {
+                scope.cancel()
+            }
         }
-        scope.cancel()
     }
 
-    private suspend fun openCentralSession(device: BluetoothDevice): ActiveCentralSession {
-        val t0 = System.currentTimeMillis()
-        val wasScanning = scanningActive
-        if (wasScanning) {
-            stopNativeScan()
-        }
-
-        val client = AndroidGattClient(activity.applicationContext, device)
+    private suspend fun Peripheral.disconnectSafely() = withContext(NonCancellable) {
         try {
-            client.connect()
+            if (isConnected) disconnect()
         } catch (e: Exception) {
-            client.close()
-            throw e
+            Log.w(TAG, "Failed to disconnect SimpleDroidBLE peer", e)
+        }
+    }
+
+    private suspend fun connectPeripheral(peripheral: Peripheral) {
+        lifecycleMutex.withLock {
+            pendingConnections++
+            updateScanLocked()
+        }
+        try {
+            withTimeout(12_000L) { peripheral.connect() }
         } finally {
-            if (wasScanning && hasAllBlePermissions() && isBluetoothAdapterEnabled()) {
-                try {
-                    startNativeScan()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to resume native scan after connect: ${e.message}")
+            withContext(NonCancellable) {
+                lifecycleMutex.withLock {
+                    pendingConnections--
+                    updateScanLocked()
                 }
             }
         }
-
-        val chunkSize = (client.mtu - 3).coerceIn(20, BleProtocol.DEFAULT_NOTIFY_CHUNK_SIZE)
-        Log.i(
-            TAG,
-            "Connected to remote peripheral in ${System.currentTimeMillis() - t0}ms (mtu=${client.mtu}, chunkSize=$chunkSize)"
-        )
-        return ActiveCentralSession(client, chunkSize)
     }
 
     private suspend fun stopInternal() {
-        val sessions = sessionsMutex.withLock {
+        val sessions = lifecycleMutex.withLock {
             val copy = activeSessions.values.toList()
             activeSessions.clear()
+            stopPeripheralLocked()
             copy
         }
-        for (session in sessions) {
-            session.close()
-        }
-
-        lifecycleMutex.withLock {
-            for (job in serverJobs) {
-                job.cancel()
-            }
-            serverJobs.clear()
-
-            stopNativeScan()
-            nativeScanner = null
-
-            try {
-                localPeripheral?.let {
-                    if (it.isStarted) {
-                        it.stop()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to stop local peripheral: ${e.message}")
-            }
-
-            signalChar = null
-            responseChar = null
-            localPeripheral = null
-            discoveredPeers.clear()
-            inboundAssembler.reset()
-            responsePayload = ByteArray(0)
-        }
+        for (session in sessions) session.disconnectSafely()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun handleNativeScanResult(result: ScanResult) {
+    private suspend fun stopPeripheralLocked() {
+        healthCheck?.cancel()
+        healthCheck = null
+        for (job in serverJobs) job.cancel()
+        serverJobs.clear()
+        connectedClients.clear()
+        stopScanLocked()
+        adapter = null
+        scanPolicy.resetFailures()
+        val peripheral = localPeripheral
+        localPeripheral = null
         try {
-            val scanRecord = result.scanRecord ?: return
-            val hasService = scanRecord.serviceUuids?.any {
-                it.uuid == SERVICE_JAVA_UUID
-            } == true
+            if (peripheral != null && peripheral.isStarted) peripheral.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to stop local peripheral: ${e.message}")
+        }
+        signalChar = null
+        responseChar = null
+        discoveredPeers.clear()
+        inboundAssembler.reset()
+        responsePayload = ByteArray(0)
+    }
 
-            // Strictly require our fixed 128-bit Flying Service UUID
-            if (!hasService) return
+    private fun handleScanResult(peripheral: Peripheral) {
+        try {
+            // SimpleDroidBLE exposes advertised services before connection, without a ScanFilter.
+            if (peripheral.services().none { it.uuid.value.equals(serviceUuid.value, ignoreCase = true) }) return
+            val address = peripheral.address.value
+            if (address.isBlank()) return
+            val manufacturer = peripheral.manufacturerData()[BleProtocol.FLYING_COMPANY_ID]
+            val (deviceId, deviceKind) = manufacturer?.let(BleProtocol::decodeManufacturerData)
+                ?: (BleProtocol.fallbackDeviceIdFromAddress(address) to "unknown")
+            if (deviceId.equals(localDeviceId, ignoreCase = true)) return
 
-            val device = result.device ?: return
-            val bleAddress = device.address ?: return
-            if (bleAddress.isBlank()) return
-
-            val mfrBytes = scanRecord.getManufacturerSpecificData(BleProtocol.FLYING_COMPANY_ID)
-            val mfrDecoded = mfrBytes?.let { BleProtocol.decodeManufacturerData(it) }
-
-            val (deviceId, deviceKind) = mfrDecoded
-                ?: Pair(BleProtocol.fallbackDeviceIdFromAddress(bleAddress), "unknown")
-
-            if (localDeviceId.isNotEmpty() && deviceId.equals(localDeviceId, ignoreCase = true)) {
-                return
+            val key = normalizeAddress(address)
+            val name = peripheral.identifier.trim().ifEmpty {
+                discoveredPeers[key]?.name?.takeUnless { it.startsWith("Flying-") }
+                    ?: "Flying-${deviceId.take(4)}"
             }
-
-            // Prefer ScanRecord.deviceName (from live ADV / Scan Response) over cached BluetoothDevice.name
-            val recordName = scanRecord.deviceName?.trim().orEmpty()
-            val cachedName = try {
-                device.name?.trim().orEmpty()
-            } catch (_: Exception) {
-                ""
-            }
-            val key = normalizeAddress(bleAddress)
-            val existingName = discoveredPeers[key]?.name?.takeUnless { it.startsWith("Flying-") }.orEmpty()
-            val name = recordName
-                .ifEmpty { cachedName }
-                .ifEmpty { existingName }
-                .ifEmpty { "Flying-${deviceId.take(4)}" }
-
-            val record = PeerRecord(
-                deviceId = deviceId,
-                name = name,
-                deviceKind = deviceKind,
-                bleAddress = bleAddress,
-                rssi = result.rssi,
-                device = device
-            )
+            val record = PeerRecord(deviceId, name, deviceKind, address, peripheral.rssi, peripheral)
             discoveredPeers[key] = record
             trigger("peer-discovered", record.toJsObject())
         } catch (e: Exception) {
-            Log.w(TAG, "Error handling native BLE scan result: ${e.message}")
+            Log.w(TAG, "Error handling SimpleDroidBLE scan result", e)
         }
     }
 

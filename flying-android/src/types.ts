@@ -46,6 +46,12 @@ export interface NearbyPeerDto {
   rssi: number;
 }
 
+export interface NearbyBackgroundStatus {
+  manufacturer: string;
+  ignoringBatteryOptimizations: boolean | null;
+  backgroundRestricted: boolean | null;
+}
+
 export interface NearbyServiceState {
   enabled: boolean;
   running: boolean;
@@ -54,6 +60,7 @@ export interface NearbyServiceState {
   bluetoothEnabled: boolean;
   permissionsGranted: boolean;
   overlayGranted: boolean;
+  backgroundStatus?: NearbyBackgroundStatus | null;
   peers: NearbyPeerDto[];
   error: string | null;
 }

@@ -134,6 +134,8 @@ pub struct NearbyServiceState {
     pub bluetooth_enabled: bool,
     pub permissions_granted: bool,
     pub overlay_granted: bool,
+    #[cfg(target_os = "android")]
+    pub background_status: Option<crate::nearby_service::BackgroundStatus>,
     pub peers: Vec<NearbyPeerDto>,
     pub error: Option<String>,
 }
@@ -391,6 +393,8 @@ pub fn setup(app: &AppHandle) {
         }
     });
 
+    tauri::async_runtime::spawn(watch_ble_recovery(app.clone(), state.clone()));
+
     // 4. Auto-start BLE advertising + scanning immediately if enabled and permissions are granted
     let app_auto = app.clone();
     let state_auto = state.clone();
@@ -506,6 +510,15 @@ pub async fn nearby_update_config(
 }
 
 #[tauri::command]
+pub async fn nearby_open_background_settings(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    crate::nearby_service::open_background_settings(&app).await?;
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
@@ -601,6 +614,102 @@ pub async fn nearby_send_to_peer(
 // BLE lifecycle helpers
 // ---------------------------------------------------------------------------
 
+async fn watch_ble_recovery(app: AppHandle, state: Arc<NearbyState>) {
+    // Coalesce adapter broadcasts while a transfer owns the GATT reply slot.
+    #[cfg(target_os = "android")]
+    let (tx, mut rx) = mpsc::channel(1);
+    #[cfg(target_os = "android")]
+    if let Err(e) = app
+        .ble()
+        .on_recovery_needed(move || {
+            let _ = tx.try_send(());
+        })
+        .await
+    {
+        warn!("Could not register BLE recovery listener: {e}");
+        return;
+    }
+    #[cfg(desktop)]
+    let mut awaiting_power = true;
+    loop {
+        #[cfg(target_os = "android")]
+        if rx.recv().await.is_none() {
+            return;
+        }
+        #[cfg(desktop)]
+        {
+            // When Bluetooth was off at startup or after teardown there is no live
+            // adapter event stream. Also catch lost advertisements after sleep.
+            let running = *state.running.lock().unwrap();
+            let interval = Duration::from_secs(if running { 15 } else { 5 });
+            let event = tokio::time::timeout(interval, app.ble().wait_for_recovery())
+                .await
+                .is_ok();
+            if !state.config.lock().unwrap().enabled {
+                awaiting_power = true;
+                continue;
+            }
+            let running = *state.running.lock().unwrap();
+            if running {
+                // Incoming offers use try_lock. Don't occupy the transfer slot for
+                // routine health probes; recheck under both locks before restarting.
+                if matches!(app.ble().peripheral_healthy().await, Ok(true)) {
+                    continue;
+                }
+            } else if !event {
+                let Ok(perm) = app.ble().check_permissions().await else {
+                    continue;
+                };
+                if !perm.bluetooth_enabled {
+                    awaiting_power = true;
+                    continue;
+                }
+                // Avoid repeatedly trying to start GATT on unsupported controllers.
+                if !awaiting_power {
+                    continue;
+                }
+            }
+            awaiting_power = false;
+        }
+        for delay in [0, 1, 3, 8] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let _transfer = state.transfer_lock.lock().await;
+            let _guard = state.lifecycle_lock.lock().await;
+            if !state.config.lock().unwrap().enabled {
+                break;
+            }
+            // A user restart or a disconnect may already have restored advertising.
+            if matches!(app.ble().peripheral_healthy().await, Ok(true)) {
+                break;
+            }
+            let Ok(perm) = app.ble().check_permissions().await else {
+                continue;
+            };
+            if !perm.granted || !perm.bluetooth_enabled {
+                #[cfg(desktop)]
+                {
+                    awaiting_power = true;
+                }
+                let running = *state.running.lock().unwrap();
+                if running && let Err(e) = stop_ble_locked(&app, &state).await {
+                    warn!("Could not release inactive BLE resources: {e}");
+                }
+                let _ = app.emit("nearby-availability-changed", ());
+                break;
+            }
+            info!("Restoring Nearby BLE advertising and GATT server");
+            let result = start_ble_locked(&app, &state, false).await;
+            let _ = app.emit("nearby-availability-changed", ());
+            match result {
+                Ok(()) => break,
+                Err(e) => warn!("BLE recovery failed: {e}"),
+            }
+        }
+    }
+}
+
 async fn start_ble_internal(
     app: &AppHandle,
     state: &Arc<NearbyState>,
@@ -611,18 +720,26 @@ async fn start_ble_internal(
     if !state.config.lock().unwrap().enabled {
         return Ok(());
     }
-    let result = start_ble(app, state, request_perms).await;
-    let running = result.is_ok();
-    *state.running.lock().unwrap() = running;
-    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
-    #[cfg(target_os = "android")]
-    app.state::<NearbyService>().set_listening(running);
+    let result = start_ble_locked(app, state, request_perms).await;
     drop(guard);
 
     #[cfg(target_os = "android")]
-    if running && request_perms {
+    if result.is_ok() && request_perms {
         crate::nearby_service::request_notifications(app).await;
     }
+    result
+}
+
+async fn start_ble_locked(
+    app: &AppHandle,
+    state: &NearbyState,
+    request_perms: bool,
+) -> Result<(), String> {
+    let result = start_ble(app, state, request_perms).await;
+    *state.running.lock().unwrap() = result.is_ok();
+    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
+    #[cfg(target_os = "android")]
+    app.state::<NearbyService>().set_listening(result.is_ok());
     result
 }
 
@@ -666,13 +783,18 @@ async fn start_ble(
 
 async fn stop_ble_internal(app: &AppHandle, state: &Arc<NearbyState>) -> Result<(), String> {
     let _guard = state.lifecycle_lock.lock().await;
+    let result = stop_ble_locked(app, state).await;
+    let _ = app.emit("nearby-stopped", ());
+    result
+}
+
+async fn stop_ble_locked(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
     *state.running.lock().unwrap() = false;
     let res = app.ble().stop().await.map_err(|e| e.to_string());
     #[cfg(target_os = "android")]
     app.state::<NearbyService>().set_listening(false);
     state.peers.lock().unwrap().clear();
     let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
-    let _ = app.emit("nearby-stopped", ());
     res
 }
 
@@ -694,6 +816,15 @@ async fn build_service_state(
         (cfg.enabled, cfg.device_id.clone(), cfg.device_name.clone())
     };
     let running = *state.running.lock().unwrap();
+    #[cfg(target_os = "android")]
+    let (overlay_granted, background_status) = if running {
+        tokio::join!(
+            overlay_granted(app),
+            crate::nearby_service::background_status(app)
+        )
+    } else {
+        (overlay_granted(app).await, None)
+    };
     let error = state.last_error.lock().unwrap().clone();
     let peers = state.snapshot_peers();
 
@@ -705,7 +836,9 @@ async fn build_service_state(
         bluetooth_enabled: perm.bluetooth_enabled,
         permissions_granted: perm.granted,
         #[cfg(target_os = "android")]
-        overlay_granted: overlay_granted(app).await,
+        overlay_granted,
+        #[cfg(target_os = "android")]
+        background_status,
         #[cfg(not(target_os = "android"))]
         overlay_granted: true,
         peers,

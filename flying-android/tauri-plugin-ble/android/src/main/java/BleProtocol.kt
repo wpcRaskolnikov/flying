@@ -122,6 +122,9 @@ internal object BleProtocol {
         return String(bytes.copyOfRange(2, 2 + expected), StandardCharsets.UTF_8)
     }
 
+    // SimpleDroidBLE 1.4.0 reports the writable payload (ATT MTU minus 3), not the raw MTU.
+    fun writeChunkSize(mtu: Int): Int = mtu.coerceIn(20, DEFAULT_NOTIFY_CHUNK_SIZE)
+
     fun chunkBytes(data: ByteArray, maxChunk: Int): List<ByteArray> {
         val size = maxOf(20, maxChunk)
         val chunks = mutableListOf<ByteArray>()
@@ -135,9 +138,14 @@ internal object BleProtocol {
     }
 }
 
-internal class FrameAssembler {
+internal class FrameAssembler(private val nowNanos: () -> Long = System::nanoTime) {
     private val buffer = ByteArrayOutputStream()
     private var expectedLen: Int? = null
+    private var lastChunkNanos = 0L
+
+    private companion object {
+        const val FRAME_IDLE_NANOS = 5_000_000_000L
+    }
 
     @Synchronized
     fun reset() {
@@ -148,6 +156,9 @@ internal class FrameAssembler {
     @Synchronized
     fun push(chunk: ByteArray): String? {
         if (chunk.isEmpty()) return null
+        val now = nowNanos()
+        if (buffer.size() > 0 && now - lastChunkNanos >= FRAME_IDLE_NANOS) reset()
+        lastChunkNanos = now
         buffer.write(chunk)
         val raw = buffer.toByteArray()
 

@@ -99,6 +99,83 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   );
 }
 
+const BACKGROUND_TIP_DISMISSED = "nearby:background-tip-dismissed:v1";
+
+function BackgroundTip({ status }: { status: NearbyServiceState["backgroundStatus"] }) {
+  const { showSnackbar } = useSnackbar();
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(BACKGROUND_TIP_DISMISSED) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const dismiss = () => {
+    setHidden(true);
+    try {
+      localStorage.setItem(BACKGROUND_TIP_DISMISSED, "1");
+    } catch {
+      // Still allow dismissal for this visit if WebView storage is unavailable.
+    }
+  };
+
+  const openSettings = async () => {
+    try {
+      await invoke("nearby_open_background_settings");
+    } catch (error) {
+      showSnackbar(`Failed to open app settings: ${error}`, "error");
+    }
+  };
+
+  const settingsButton = (
+    <Button size="small" onClick={openSettings}>
+      Open app settings
+    </Button>
+  );
+
+  if (hidden) {
+    return (
+      <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
+        <Button size="small" onClick={() => setHidden(false)}>
+          Background tips
+        </Button>
+        {settingsButton}
+      </Stack>
+    );
+  }
+
+  const isVivo = /vivo|iqoo/i.test(status?.manufacturer ?? "");
+  const exempt = status?.ignoringBatteryOptimizations;
+  const restricted = status?.backgroundRestricted;
+
+  return (
+    <Alert
+      severity={restricted ? "warning" : "info"}
+      onClose={dismiss}
+      closeText="Dismiss background tips"
+    >
+      <Stack spacing={1} alignItems="flex-start">
+        <Typography variant="subtitle2">Keep Nearby running in the background</Typography>
+        <Typography variant="body2">
+          Your phone may pause incoming requests when you switch apps or lock
+          the screen, even if Android reports no restrictions.
+        </Typography>
+        <Typography variant="body2">
+          {isVivo
+            ? "On vivo or iQOO, go to Settings → Battery → Background power consumption management → Flying → Allow high background power consumption."
+            : "In Flying’s app settings, open Battery and allow unrestricted background use."}
+        </Typography>
+        <Typography variant="caption">
+          Android battery optimization: {exempt == null ? "unknown" : exempt ? "off" : "on"}.
+          {" "}Background restriction: {restricted == null ? "unknown" : restricted ? "on" : "off"}.
+        </Typography>
+        {settingsButton}
+      </Stack>
+    </Alert>
+  );
+}
+
 function NearbyPage() {
   const [serviceState, setServiceState] = useState<NearbyServiceState | null>(
     null,
@@ -173,12 +250,17 @@ function NearbyPage() {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
-    listen("nearby-stopped", () => {
-      if (active) void refreshState();
-    }).then((unlisten) => {
-      if (active) unlisteners.push(unlisten);
-      else unlisten();
-    });
+    const stateEvents = isAndroid
+      ? ["nearby-stopped", "nearby-availability-changed"]
+      : ["nearby-stopped"];
+    for (const name of stateEvents) {
+      listen(name, () => {
+        if (active) void refreshState();
+      }).then((unlisten) => {
+        if (active) unlisteners.push(unlisten);
+        else unlisten();
+      });
+    }
 
     listen<NearbyPeerDto[]>("nearby-peers-updated", (event) => {
       if (!active) return;
@@ -303,7 +385,7 @@ function NearbyPage() {
         unlisten();
       }
     };
-  }, [refreshState, sendToPeer, showSnackbar]);
+  }, [isAndroid, refreshState, sendToPeer, showSnackbar]);
 
   const pickOrSend = async (kind: "file" | "folder", deviceId?: string) => {
     setBusy(true);
@@ -345,7 +427,9 @@ function NearbyPage() {
           </Typography>
           <Typography variant="body2" color="text.secondary">
             {serviceState
-              ? `Visible as "${serviceState.deviceName}" via Bluetooth`
+              ? isRunning
+                ? `Visible as "${serviceState.deviceName}" via Bluetooth`
+                : `Device name: ${serviceState.deviceName}`
               : "Discovering nearby Flying devices via Bluetooth…"}
           </Typography>
         </Box>
@@ -434,6 +518,10 @@ function NearbyPage() {
             popups on your home screen.
           </Alert>
         )}
+
+      {isAndroid && serviceState?.running && (
+        <BackgroundTip status={serviceState.backgroundStatus} />
+      )}
 
       <Paper
         variant="outlined"

@@ -2,6 +2,7 @@ package com.wpc.flying_android
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,9 +10,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
@@ -50,6 +54,45 @@ class NearbyServicePlugin(private val activity: Activity) : Plugin(activity) {
         activity.runOnUiThread {
             if (!activity.isDestroyed) NearbyService.update(activity as AppCompatActivity, args)
             invoke.resolve()
+        }
+    }
+
+    @Command
+    fun backgroundStatus(invoke: Invoke) {
+        val status = JSObject().put("manufacturer", Build.MANUFACTURER)
+        // Some vendor builds may only expose one of the two Android checks.
+        try {
+            activity.getSystemService(PowerManager::class.java)?.let {
+                status.put("ignoringBatteryOptimizations", it.isIgnoringBatteryOptimizations(activity.packageName))
+            }
+        } catch (e: RuntimeException) {
+            Log.w("NearbyService", "Cannot read battery optimization status", e)
+        }
+        try {
+            activity.getSystemService(ActivityManager::class.java)?.let {
+                status.put("backgroundRestricted", it.isBackgroundRestricted)
+            }
+        } catch (e: RuntimeException) {
+            Log.w("NearbyService", "Cannot read background restrictions", e)
+        }
+        invoke.resolve(status)
+    }
+
+    @Command
+    fun openBackgroundSettings(invoke: Invoke) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) {
+                invoke.reject("Flying is no longer active.")
+                return@runOnUiThread
+            }
+            try {
+                val uri = Uri.fromParts("package", activity.packageName, null)
+                activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
+                invoke.resolve()
+            } catch (e: RuntimeException) {
+                Log.w("NearbyService", "Cannot open app settings", e)
+                invoke.reject("Open Settings → Apps → Flying manually.")
+            }
         }
     }
 
@@ -144,6 +187,8 @@ class NearbyService : Service() {
                 return START_NOT_STICKY
             }
             instance = this
+            displayed = transfer
+            lastUpdate = SystemClock.elapsedRealtime()
             Log.i(TAG, "Foreground service started")
         }
         if (actions == null || (!listening && transfer == null)) {
@@ -174,26 +219,17 @@ class NearbyService : Service() {
         }
         val previous = displayed
         if (active == previous) return
-        val sameTransfer = active != null && active.id == previous?.id
-        if (sameTransfer && active?.progress != null && previous?.progress != null &&
-            previous.progress > 0 && now - lastUpdate < UPDATE_INTERVAL_MS
+        if (active?.progress != null && previous != null && active.id == previous.id &&
+            (previous.progress ?: 0) > 0 && now - lastUpdate < UPDATE_INTERVAL_MS
         ) return
-        when {
-            active == null -> Log.i(TAG, "Listening")
-            active.waiting -> Log.i(TAG, "Waiting for confirmation")
-            active.progress == null -> Log.i(TAG, "Preparing transfer")
-            active.progress > 0 && (!sameTransfer || (previous?.progress ?: 0) == 0) ->
-                Log.i(TAG, "File transfer progress received")
-
-            !sameTransfer || previous?.progress == null -> Log.i(TAG, "TCP connected, starting secure transfer")
-        }
+        if (active?.waiting == true) Log.i(TAG, "Waiting for confirmation")
         notifications.notify(NOTIFICATION, notification())
         lastUpdate = now
         displayed = active
     }
 
     private fun notification(): Notification {
-        val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val open = Intent(this, MainActivity::class.java)
         val active = transfer
         val text = when {
             active == null -> getString(R.string.nearby_listening)

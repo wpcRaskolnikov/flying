@@ -84,6 +84,32 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
 pub struct Ble<R: Runtime>(PluginHandle<R>);
 
 impl<R: Runtime> Ble<R> {
+    pub async fn on_recovery_needed(
+        &self,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.0
+            .run_mobile_plugin_async(
+                "registerListener",
+                RegisterListenerArgs {
+                    event: "recovery-needed",
+                    handler: Channel::new(move |_| {
+                        notify();
+                        Ok(())
+                    }),
+                },
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn peripheral_healthy(&self) -> Result<bool> {
+        self.0
+            .run_mobile_plugin_async("peripheralHealthy", EmptyArgs {})
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn check_permissions(&self) -> Result<PermissionStatus> {
         self.0
             .run_mobile_plugin_async("checkBlePermissions", EmptyArgs {})
