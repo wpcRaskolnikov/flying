@@ -1,6 +1,10 @@
 use std::{io, sync::Arc};
+
 #[cfg(target_os = "android")]
 use tauri::plugin::mobile::PluginInvokeError;
+
+#[cfg(target_os = "linux")]
+use nmrs::{ConnectionError, raw::zbus};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -56,6 +60,53 @@ impl From<PluginInvokeError> for Error {
             Some("LOST") => Self::Lost,
             Some("PLATFORM") => Self::Platform(response.to_string()),
             _ => Self::PluginInvoke(Arc::new(error)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<zbus::Error> for Error {
+    fn from(error: zbus::Error) -> Self {
+        match &error {
+            zbus::Error::MethodError(name, _, _)
+                if matches!(
+                    name.as_str().rsplit('.').next(),
+                    Some("PermissionDenied" | "AccessDenied" | "NotAuthorized")
+                ) =>
+            {
+                Self::PermissionDenied
+            }
+            zbus::Error::FDO(err)
+                if matches!(
+                    **err,
+                    zbus::fdo::Error::AccessDenied(_)
+                        | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
+                ) =>
+            {
+                Self::PermissionDenied
+            }
+            zbus::Error::InputOutput(err) | zbus::Error::Connection(err, _)
+                if err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Self::PermissionDenied
+            }
+            _ => Self::Platform(error.to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<ConnectionError> for Error {
+    fn from(error: ConnectionError) -> Self {
+        match error {
+            ConnectionError::Dbus(source) => source.into(),
+            ConnectionError::DbusOperation { context, source } => match Self::from(source) {
+                Self::Platform(message) => Self::Platform(format!("{context}: {message}")),
+                error => error,
+            },
+            ConnectionError::NoWifiDevice => Self::NoAdapter,
+            ConnectionError::Timeout | ConnectionError::SupplicantTimeout => Self::Timeout,
+            _ => Self::Platform(error.to_string()),
         }
     }
 }

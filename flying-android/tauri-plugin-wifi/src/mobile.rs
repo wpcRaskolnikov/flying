@@ -123,7 +123,7 @@ impl<R: Runtime> AndroidWifi<R> {
             return Err(Error::Cancelled);
         }
 
-        let id = ctx.id;
+        let id = ctx.id();
         let result = async {
             let data = ctx
                 .run_until_cancelled(self.start(id, request))

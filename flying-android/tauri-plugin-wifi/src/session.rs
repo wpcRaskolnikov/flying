@@ -1,4 +1,4 @@
-use crate::{Credentials, Error, Operation, Result, SessionData, platform::Connection};
+use crate::{Credentials, Error, Result, SessionData, WifiMode, platform::Connection};
 use std::{
     net::Ipv4Addr,
     sync::{
@@ -104,15 +104,16 @@ struct Slots {
 }
 
 impl Slots {
-    fn slot_mut(&mut self, operation: Operation) -> &mut Option<Session> {
-        match operation {
-            Operation::Connect => &mut self.connection,
-            Operation::Hotspot => &mut self.hotspot,
+    fn slot_mut(&mut self, mode: WifiMode) -> &mut Option<Session> {
+        match mode {
+            WifiMode::Station => &mut self.connection,
+            #[cfg(not(target_os = "macos"))]
+            WifiMode::AccessPoint => &mut self.hotspot,
         }
     }
 
-    fn try_insert(&mut self, operation: Operation, session: Session) -> Result<()> {
-        let slot = self.slot_mut(operation);
+    fn try_insert(&mut self, mode: WifiMode, session: Session) -> Result<()> {
+        let slot = self.slot_mut(mode);
         if slot.is_some() {
             return Err(Error::Busy);
         }
@@ -171,7 +172,7 @@ impl SessionManager {
 
     pub(crate) async fn start<F, Fut>(
         self: &Arc<Self>,
-        operation: Operation,
+        mode: WifiMode,
         timeout: Duration,
         run: F,
     ) -> Result<(SessionLease, SessionData)>
@@ -196,7 +197,7 @@ impl SessionManager {
             cancel: cancel.clone(),
             end_result: end_tx,
         };
-        self.slots.lock().unwrap().try_insert(operation, session)?;
+        self.slots.lock().unwrap().try_insert(mode, session)?;
 
         let lease = SessionLease {
             id,
@@ -250,12 +251,17 @@ impl SessionManager {
 }
 
 pub(crate) struct Context {
-    pub(crate) id: u64,
+    id: u64,
     sessions: Arc<SessionManager>,
     cancel: CancellationToken,
 }
 
 impl Context {
+    #[cfg(target_os = "android")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn ready(&self, data: SessionData) -> Result<()> {
         self.sessions.ready(self.id, data)
     }

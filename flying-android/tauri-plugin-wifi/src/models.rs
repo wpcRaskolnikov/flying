@@ -12,9 +12,20 @@ pub struct Capabilities {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Operation {
-    Connect,
-    Hotspot,
+pub(crate) enum WifiMode {
+    Station,
+    #[cfg(not(target_os = "macos"))]
+    AccessPoint,
+}
+
+impl WifiMode {
+    pub(crate) fn for_request(request: &Request) -> Self {
+        match request {
+            Request::Connect(_) => Self::Station,
+            #[cfg(not(target_os = "macos"))]
+            Request::Hotspot => Self::AccessPoint,
+        }
+    }
 }
 
 pub struct ConnectOptions {

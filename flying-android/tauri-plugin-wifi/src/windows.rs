@@ -239,7 +239,7 @@ impl Wlan {
         {
             None
         } else {
-            let xml = temporary_profile(ctx.id, &connection.ssid, &password);
+            let xml = temporary_profile(&connection.ssid, &password);
             check_cancelled(ctx)?;
             self.connect(&guid, wlan_connection_mode_temporary_profile, &xml)?;
             Some(Join {
@@ -285,7 +285,7 @@ impl Drop for Wlan {
     }
 }
 
-fn temporary_profile(id: u64, ssid: &str, password: &str) -> Vec<u16> {
+fn temporary_profile(ssid: &str, password: &str) -> Vec<u16> {
     // Hex preserves the exact UTF-8 SSID bytes without placing user text in XML tags.
     let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
     let key = password
@@ -294,7 +294,7 @@ fn temporary_profile(id: u64, ssid: &str, password: &str) -> Vec<u16> {
         .replace('>', "&gt;");
     format!(
         r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-<name>wifi-session-{id}</name><SSIDConfig><SSID><hex>{hex}</hex></SSID></SSIDConfig>
+<name>wifi-session</name><SSIDConfig><SSID><hex>{hex}</hex></SSID></SSIDConfig>
 <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
 <MSM><security><authEncryption><authentication>WPA2PSK</authentication>
 <encryption>AES</encryption><useOneX>false</useOneX></authEncryption>

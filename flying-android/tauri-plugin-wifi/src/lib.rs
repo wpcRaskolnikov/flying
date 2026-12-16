@@ -26,7 +26,7 @@ use tauri::{
 pub use error::{Error, Result};
 
 pub use models::{Capabilities, ConnectOptions, HotspotOptions};
-use models::{Credentials, Operation, Request, SessionData};
+use models::{Credentials, Request, SessionData, WifiMode};
 
 use session::{Context, SessionLease, SessionManager};
 pub use session::{WifiConnection, WifiHotspot, WifiHotspot as HotspotSession};
@@ -113,15 +113,11 @@ impl<R: Runtime> Wifi<R> {
         timeout: Duration,
         request: Request,
     ) -> Result<(SessionLease, SessionData)> {
-        let operation = match request {
-            Request::Connect(_) => Operation::Connect,
-            #[cfg(not(target_os = "macos"))]
-            Request::Hotspot => Operation::Hotspot,
-        };
+        let mode = WifiMode::for_request(&request);
         #[cfg(target_os = "android")]
         let android = self.android.clone();
         self.sessions
-            .start(operation, timeout, move |ctx| async move {
+            .start(mode, timeout, move |ctx| async move {
                 #[cfg(target_os = "android")]
                 return android.run(ctx, request).await;
                 #[cfg(not(target_os = "android"))]
