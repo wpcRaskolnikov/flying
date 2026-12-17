@@ -57,10 +57,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 pub struct Wifi<R: Runtime> {
     sessions: Arc<SessionManager>,
-    #[cfg(target_os = "android")]
-    android: platform::AndroidWifi<R>,
-    #[cfg(target_os = "macos")]
-    app: AppHandle<R>,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    backend: platform::Backend<R>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    backend: platform::Backend,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     runtime: std::marker::PhantomData<fn() -> R>,
 }
@@ -75,37 +75,26 @@ impl<R: Runtime> Wifi<R> {
         Ok(Self {
             sessions: SessionManager::new(),
             #[cfg(target_os = "android")]
-            android: platform::init(api)?,
+            backend: platform::Backend::new(api)?,
             #[cfg(target_os = "macos")]
-            app: app.clone(),
+            backend: platform::Backend::new(app),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            backend: platform::Backend,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             runtime: std::marker::PhantomData,
         })
     }
 
     pub async fn check_permissions(&self) -> Result<PermissionState> {
-        #[cfg(target_os = "android")]
-        return self.android.check_permissions().await;
-        #[cfg(target_os = "macos")]
-        return platform::permissions(&self.app, false).await;
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        Ok(PermissionState::Granted)
+        self.backend.check_permissions().await
     }
 
     pub async fn request_permissions(&self) -> Result<PermissionState> {
-        #[cfg(target_os = "android")]
-        return self.android.request_permissions().await;
-        #[cfg(target_os = "macos")]
-        return platform::permissions(&self.app, true).await;
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        self.check_permissions().await
+        self.backend.request_permissions().await
     }
 
     pub async fn capabilities(&self) -> Result<Capabilities> {
-        #[cfg(target_os = "android")]
-        return self.android.capabilities().await;
-        #[cfg(not(target_os = "android"))]
-        platform::capabilities().await
+        self.backend.capabilities().await
     }
 
     async fn start(
@@ -114,14 +103,10 @@ impl<R: Runtime> Wifi<R> {
         request: Request,
     ) -> Result<(SessionLease, SessionData)> {
         let mode = WifiMode::for_request(&request);
-        #[cfg(target_os = "android")]
-        let android = self.android.clone();
+        let backend = self.backend.clone();
         self.sessions
             .start(mode, timeout, move |ctx| async move {
-                #[cfg(target_os = "android")]
-                return android.run(ctx, request).await;
-                #[cfg(not(target_os = "android"))]
-                platform::run(ctx, request).await
+                backend.run(ctx, request).await
             })
             .await
     }
@@ -135,9 +120,6 @@ impl<R: Runtime> Wifi<R> {
         match data {
             SessionData::Connection(_) => Ok(WifiConnection {
                 lease,
-                #[cfg(target_os = "android")]
-                android: self.android.clone(),
-                #[cfg(not(target_os = "android"))]
                 runtime: std::marker::PhantomData,
             }),
             #[cfg(not(target_os = "macos"))]

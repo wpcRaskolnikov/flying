@@ -4,6 +4,7 @@ use std::{
     net::Ipv4Addr,
     num::NonZeroU64,
     os::fd::{AsFd, AsRawFd},
+    pin::Pin,
     sync::Arc,
 };
 use tauri::{
@@ -17,17 +18,9 @@ use crate::{
 
 const PLUGIN_IDENTIFIER: &str = "com.plugin.wifi";
 
-pub(crate) fn init<R: Runtime, C: DeserializeOwned>(
-    api: PluginApi<R, C>,
-) -> Result<AndroidWifi<R>> {
-    api.register_android_plugin(PLUGIN_IDENTIFIER, "WifiPlugin")
-        .map(AndroidWifi)
-        .map_err(Into::into)
-}
+pub(crate) struct Backend<R: Runtime>(PluginHandle<R>);
 
-pub(crate) struct AndroidWifi<R: Runtime>(PluginHandle<R>);
-
-impl<R: Runtime> Clone for AndroidWifi<R> {
+impl<R: Runtime> Clone for Backend<R> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -47,11 +40,21 @@ struct ConnectArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Connection {
+struct ConnectResponse {
     network_handle: NonZeroU64,
 }
 
+type GatewayFuture = Pin<Box<dyn Future<Output = Result<Option<Ipv4Addr>>> + Send>>;
+
+pub(crate) struct Connection {
+    network_handle: NonZeroU64,
+    gateway: Box<dyn Fn() -> GatewayFuture + Send + Sync>,
+}
+
 impl Connection {
+    pub(crate) fn gateway_ip(&self) -> GatewayFuture {
+        (self.gateway)()
+    }
     pub(crate) fn bind_socket(&self, socket: &impl AsFd) -> Result<()> {
         #[link(name = "android")]
         unsafe extern "C" {
@@ -66,7 +69,12 @@ impl Connection {
     }
 }
 
-impl<R: Runtime> AndroidWifi<R> {
+impl<R: Runtime> Backend<R> {
+    pub(crate) fn new<C: DeserializeOwned>(api: PluginApi<R, C>) -> Result<Self> {
+        api.register_android_plugin(PLUGIN_IDENTIFIER, "WifiPlugin")
+            .map(Self)
+            .map_err(Into::into)
+    }
     pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
         self.0
             .run_mobile_plugin_async("capabilities", ())
@@ -90,7 +98,7 @@ impl<R: Runtime> AndroidWifi<R> {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn gateway_ip(&self, id: u64) -> Result<Option<Ipv4Addr>> {
+    async fn gateway_ip(&self, id: u64) -> Result<Option<Ipv4Addr>> {
         self.0
             .run_mobile_plugin_async("gatewayIp", json!({ "id": id.to_string() }))
             .await
@@ -105,8 +113,16 @@ impl<R: Runtime> AndroidWifi<R> {
                     id: id.to_string(),
                     credentials,
                 };
-                let connection = self.0.run_mobile_plugin_async("connect", args).await?;
-                Ok(SessionData::Connection(Arc::new(connection)))
+                let response: ConnectResponse =
+                    self.0.run_mobile_plugin_async("connect", args).await?;
+                let backend = self.clone();
+                Ok(SessionData::Connection(Arc::new(Connection {
+                    network_handle: response.network_handle,
+                    gateway: Box::new(move || {
+                        let backend = backend.clone();
+                        Box::pin(async move { backend.gateway_ip(id).await })
+                    }),
+                })))
             }
             Request::Hotspot => {
                 let credentials = self

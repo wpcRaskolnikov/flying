@@ -25,12 +25,15 @@ serde_json = "1"
 nmrs = "3.5.13"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-version = "0.1.7"
 windows = { version = "0.62.2", features = [
     "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Devices_WiFi",
     "Devices_WiFiDirect",
+    "Security_Authorization_AppCapabilityAccess",
     "Security_Credentials",
 ] }
 

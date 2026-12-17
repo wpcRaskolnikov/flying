@@ -1,19 +1,14 @@
-use crate::{Capabilities, Context, Credentials, Error, Request, Result, SessionData};
-use std::{
-    net::Ipv4Addr,
-    ptr, slice,
-    sync::{Arc, Mutex},
-    thread,
-    time::Duration,
+use crate::{
+    Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
 };
+use std::{net::Ipv4Addr, ptr, slice, sync::Arc, thread, time::Duration};
 use windows::{
+    Devices::WiFi::{WiFiAccessStatus, WiFiAdapter},
     Devices::WiFiDirect::{
         WiFiDirectAdvertisementPublisher as Publisher,
         WiFiDirectAdvertisementPublisherStatus as PublisherStatus,
-        WiFiDirectAdvertisementPublisherStatusChangedEventArgs as StatusChangedArgs,
-        WiFiDirectError,
     },
-    Foundation::TypedEventHandler,
+    Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus},
     Security::Credentials::PasswordCredential,
     Win32::{
         Foundation::{ERROR_INVALID_STATE, HANDLE, REGDB_E_CLASSNOTREG},
@@ -22,16 +17,14 @@ use windows::{
                 ConvertInterfaceGuidToLuid, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2,
             },
             WiFi::{
-                DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, WLAN_API_VERSION_2_0,
-                WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE, WLAN_CONNECTION_PARAMETERS,
-                WLAN_INTERFACE_INFO, WLAN_INTERFACE_STATE, WlanCloseHandle, WlanConnect,
-                WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
-                WlanQueryInterface, dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
-                wlan_connection_mode_temporary_profile, wlan_interface_state_associating,
-                wlan_interface_state_authenticating, wlan_interface_state_connected,
-                wlan_interface_state_disconnected, wlan_interface_state_discovering,
-                wlan_interface_state_not_ready, wlan_intf_opcode_current_connection,
-                wlan_intf_opcode_interface_state,
+                WLAN_API_VERSION_2_0, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
+                WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO, WLAN_INTERFACE_STATE,
+                WLAN_MAX_NAME_LENGTH, WlanCloseHandle, WlanConnect, WlanDisconnect,
+                WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+                dot11_BSS_type_infrastructure, wlan_connection_mode_auto,
+                wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
+                wlan_interface_state_connected, wlan_interface_state_disconnected,
+                wlan_intf_opcode_current_connection, wlan_intf_opcode_interface_state,
             },
         },
         Networking::WinSock::AF_INET,
@@ -48,59 +41,82 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Platform(format!("Windows Wi-Fi worker: {e}")))?
 }
 
-pub(crate) async fn capabilities() -> Result<Capabilities> {
-    blocking(|| {
-        let has_adapter = !Wlan::open()?.interfaces()?.is_empty();
-        Ok(Capabilities {
-            has_adapter,
-            connect: has_adapter,
-            // The publisher can exist even when the driver cannot start a legacy AP.
-            hotspot: if has_adapter { None } else { Some(false) },
-        })
-    })
-    .await
-}
+#[derive(Clone)]
+pub(crate) struct Backend;
 
-pub(crate) async fn run(ctx: Context, request: Request) -> Result<()> {
-    blocking(move || {
-        check_cancelled(&ctx)?;
-        let wlan = Wlan::open()?;
-        let interfaces = wlan.interfaces()?;
-        if interfaces.is_empty() {
-            return Err(Error::NoAdapter);
+impl Backend {
+    pub(crate) async fn check_permissions(&self) -> Result<PermissionState> {
+        // Windows 11 24H2 introduced location consent for querying the current WLAN connection.
+        if windows_version::OsVersion::current().build < 26100 {
+            return Ok(PermissionState::Granted);
         }
-        match request {
-            Request::Connect(credentials) => {
-                // Prefer a free radio over interrupting an active connection.
-                let interface = interfaces
-                    .iter()
-                    .filter(|i| {
-                        i.isState == wlan_interface_state_connected
-                            || i.isState == wlan_interface_state_disconnected
-                    })
-                    .min_by_key(|i| i.isState != wlan_interface_state_disconnected)
-                    .ok_or(Error::Busy)?;
-                wlan.join(&ctx, interface.InterfaceGuid, credentials)
+        blocking(|| {
+            let capability = AppCapability::Create(&HSTRING::from("wiFiControl"))?;
+            match capability.CheckAccess()? {
+                AppCapabilityAccessStatus::Allowed => Ok(PermissionState::Granted),
+                AppCapabilityAccessStatus::UserPromptRequired => Ok(PermissionState::Prompt),
+                AppCapabilityAccessStatus::NotDeclaredByApp => Err(Error::Platform(
+                    "Windows reports that the app has not declared wiFiControl".into(),
+                )),
+                _ => Ok(PermissionState::Denied),
             }
-            Request::Hotspot => Hotspot::run(&ctx),
+        })
+        .await
+    }
+
+    pub(crate) async fn request_permissions(&self) -> Result<PermissionState> {
+        let state = self.check_permissions().await?;
+        if state != PermissionState::Prompt {
+            return Ok(state);
         }
-    })
-    .await
+        match WiFiAdapter::RequestAccessAsync()?.await? {
+            WiFiAccessStatus::Allowed => Ok(PermissionState::Granted),
+            WiFiAccessStatus::Unspecified => self.check_permissions().await,
+            _ => Ok(PermissionState::Denied),
+        }
+    }
+
+    pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
+        blocking(|| {
+            let has_adapter = !Wlan::open()?.interfaces()?.is_empty();
+            Ok(Capabilities {
+                has_adapter,
+                connect: has_adapter,
+                hotspot: if has_adapter { None } else { Some(false) },
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
+        blocking(move || {
+            check_cancelled(&ctx)?;
+            match request {
+                Request::Connect(credentials) => Session::run(&ctx, credentials),
+                Request::Hotspot => Hotspot::run(&ctx),
+            }
+        })
+        .await
+    }
 }
 
 pub(crate) struct Connection {
     guid: GUID,
     ssid: String,
+    profile_name: String,
 }
 
 impl Connection {
     fn matches(&self, current: &WLAN_CONNECTION_ATTRIBUTES) -> bool {
         let actual = &current.wlanAssociationAttributes.dot11Ssid;
-        actual.ucSSID.get(..actual.uSSIDLength as usize) == Some(self.ssid.as_bytes())
-            && matches!(
-                current.wlanSecurityAttributes.dot11AuthAlgorithm,
-                DOT11_AUTH_ALGO_RSNA_PSK | DOT11_AUTH_ALGO_WPA3_SAE
-            )
+        current.wlanConnectionMode == wlan_connection_mode_temporary_profile
+            && actual.ucSSID.get(..actual.uSSIDLength as usize) == Some(self.ssid.as_bytes())
+            && current
+                .strProfileName
+                .iter()
+                .copied()
+                .take_while(|&c| c != 0)
+                .eq(self.profile_name.encode_utf16())
     }
 
     fn is_active(&self, wlan: &Wlan) -> Result<bool> {
@@ -152,9 +168,7 @@ fn wait_ready(ctx: &Context, mut ready: impl FnMut() -> Result<bool>) -> Result<
     }
 }
 
-fn maintain(ctx: &Context, data: SessionData, active: impl Fn() -> Result<bool>) -> Result<()> {
-    check_cancelled(ctx)?;
-    ctx.ready(data)?;
+fn monitor(ctx: &Context, active: impl Fn() -> Result<bool>) -> Result<()> {
     while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
         if !active().unwrap_or(false) && !ctx.is_cancelled() {
             return Err(Error::Lost);
@@ -163,7 +177,7 @@ fn maintain(ctx: &Context, data: SessionData, active: impl Fn() -> Result<bool>)
     Ok(())
 }
 
-fn win32(code: u32, operation: &str) -> Result<()> {
+fn win32_result(code: u32, operation: &str) -> Result<()> {
     HRESULT::from_win32(code)
         .ok()
         .map_err(|error| match Error::from(error) {
@@ -173,12 +187,17 @@ fn win32(code: u32, operation: &str) -> Result<()> {
 }
 
 struct Wlan(HANDLE);
+impl Drop for Wlan {
+    fn drop(&mut self) {
+        unsafe { WlanCloseHandle(self.0, None) };
+    }
+}
 
 impl Wlan {
     fn open() -> Result<Self> {
         let mut handle = HANDLE::default();
         let mut version = 0;
-        win32(
+        win32_result(
             unsafe { WlanOpenHandle(WLAN_API_VERSION_2_0, None, &mut version, &mut handle) },
             "WlanOpenHandle",
         )?;
@@ -187,11 +206,11 @@ impl Wlan {
 
     fn interfaces(&self) -> Result<Vec<WLAN_INTERFACE_INFO>> {
         let mut list = ptr::null_mut();
-        win32(
+        win32_result(
             unsafe { WlanEnumInterfaces(self.0, None, &mut list) },
             "WlanEnumInterfaces",
         )?;
-        // InterfaceInfo is a variable-length trailing array owned by WLAN API.
+
         unsafe {
             let items = slice::from_raw_parts(
                 ptr::addr_of!((*list).InterfaceInfo).cast(),
@@ -206,7 +225,7 @@ impl Wlan {
     fn state(&self, guid: &GUID) -> Result<WLAN_INTERFACE_STATE> {
         let mut data = ptr::null_mut();
         let mut size = 0;
-        win32(
+        win32_result(
             unsafe {
                 WlanQueryInterface(
                     self.0,
@@ -220,17 +239,18 @@ impl Wlan {
             },
             "WlanQueryInterface",
         )?;
+
         unsafe {
-            let value = (size as usize >= size_of::<WLAN_INTERFACE_STATE>())
-                .then(|| data.cast::<WLAN_INTERFACE_STATE>().read());
+            let value = data.cast::<WLAN_INTERFACE_STATE>().read();
             WlanFreeMemory(data);
-            value.ok_or_else(|| Error::Platform("Invalid WLAN interface state".into()))
+            Ok(value)
         }
     }
 
     fn current(&self, guid: &GUID) -> Result<Option<WLAN_CONNECTION_ATTRIBUTES>> {
         let mut data = ptr::null_mut();
         let mut size = 0;
+
         let code = unsafe {
             WlanQueryInterface(
                 self.0,
@@ -245,8 +265,8 @@ impl Wlan {
         if code == ERROR_INVALID_STATE.0 {
             return Ok(None);
         }
-        win32(code, "WlanQueryInterface")?;
-        // This opcode returns a single fixed-size structure, with no borrowed fields.
+        win32_result(code, "WlanQueryInterface")?;
+
         let current = unsafe {
             let value = (size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>())
                 .then(|| data.cast::<WLAN_CONNECTION_ATTRIBUTES>().read());
@@ -254,67 +274,6 @@ impl Wlan {
             value.ok_or_else(|| Error::Platform("Invalid WLAN connection attributes".into()))?
         };
         Ok((current.isState == wlan_interface_state_connected).then_some(current))
-    }
-
-    fn join(&self, ctx: &Context, guid: GUID, credentials: Credentials) -> Result<()> {
-        let Credentials { ssid, password } = credentials;
-        let connection = Arc::new(Connection { guid, ssid });
-        let previous = self.current(&guid)?;
-        // Only restore the network if we actually requested a new association.
-        let mut guard = if previous
-            .as_ref()
-            .is_some_and(|current| connection.matches(current))
-        {
-            None
-        } else {
-            let xml = temporary_profile(&connection.ssid, &password);
-            check_cancelled(ctx)?;
-            self.connect(&guid, wlan_connection_mode_temporary_profile, &xml)?;
-            Some(Join {
-                wlan: self,
-                connection: &connection,
-                previous,
-                associated: false,
-            })
-        };
-        drop(password);
-
-        if let Some(join) = &mut guard {
-            let mut attempt_started = false;
-            wait_ready(ctx, || {
-                if connection.is_active(self)? {
-                    return Ok(true);
-                }
-                let state = self.state(&guid)?;
-                if matches!(
-                    state,
-                    wlan_interface_state_discovering
-                        | wlan_interface_state_associating
-                        | wlan_interface_state_authenticating
-                ) {
-                    attempt_started = true;
-                    return Ok(false);
-                }
-                if state == wlan_interface_state_not_ready {
-                    return Err(Error::Platform("Wi-Fi interface is not ready".into()));
-                }
-                if attempt_started
-                    && matches!(
-                        state,
-                        wlan_interface_state_disconnected | wlan_interface_state_connected
-                    )
-                {
-                    return Err(Error::Platform("Wi-Fi connection attempt failed".into()));
-                }
-                Ok(false)
-            })?;
-            join.associated = true;
-        }
-        maintain(
-            ctx,
-            SessionData::Connection(Arc::clone(&connection)),
-            || connection.is_active(self),
-        )
     }
 
     fn connect(&self, guid: &GUID, mode: WLAN_CONNECTION_MODE, profile: &[u16]) -> Result<()> {
@@ -327,21 +286,110 @@ impl Wlan {
             dot11BssType: dot11_BSS_type_infrastructure,
             ..Default::default()
         };
-        win32(
+        win32_result(
             unsafe { WlanConnect(self.0, guid, &parameters, None) },
             "WlanConnect",
         )
     }
-}
 
-impl Drop for Wlan {
-    fn drop(&mut self) {
-        unsafe { WlanCloseHandle(self.0, None) };
+    fn disconnect(&self, guid: &GUID) -> Result<()> {
+        win32_result(
+            unsafe { WlanDisconnect(self.0, guid, None) },
+            "WlanDisconnect",
+        )
     }
 }
 
-fn temporary_profile(ssid: &str, password: &str) -> Vec<u16> {
-    // Hex preserves the exact UTF-8 SSID bytes without placing user text in XML tags.
+struct Session {
+    wlan: Wlan,
+    connection: Arc<Connection>,
+    previous_profile: Option<[u16; WLAN_MAX_NAME_LENGTH as usize]>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+impl Session {
+    fn run(ctx: &Context, credentials: Credentials) -> Result<()> {
+        let session = Self::start(ctx, credentials)?;
+        wait_ready(ctx, || session.connection.is_active(&session.wlan))?;
+        check_cancelled(ctx)?;
+        ctx.ready(SessionData::Connection(Arc::clone(&session.connection)))?;
+        monitor(ctx, || session.connection.is_active(&session.wlan))
+    }
+
+    fn start(ctx: &Context, credentials: Credentials) -> Result<Self> {
+        let wlan = Wlan::open()?;
+        let interfaces = wlan.interfaces()?;
+        if interfaces.is_empty() {
+            return Err(Error::NoAdapter);
+        }
+
+        let interface = interfaces
+            .iter()
+            .filter(|i| {
+                i.isState == wlan_interface_state_connected
+                    || i.isState == wlan_interface_state_disconnected
+            })
+            .min_by_key(|i| i.isState != wlan_interface_state_disconnected)
+            .ok_or(Error::Busy)?;
+        let guid = interface.InterfaceGuid;
+        let previous_profile = wlan
+            .current(&guid)?
+            .filter(|old| {
+                (old.wlanConnectionMode == wlan_connection_mode_profile
+                    || old.wlanConnectionMode == wlan_connection_mode_auto)
+                    && old.strProfileName[0] != 0
+            })
+            .map(|old| old.strProfileName);
+
+        let Credentials { ssid, password } = credentials;
+        let connection = Arc::new(Connection {
+            guid,
+            ssid,
+            profile_name: format!("wifi-{}", uuid::Uuid::new_v4().simple()),
+        });
+        let xml = temporary_profile(&connection.profile_name, &connection.ssid, &password);
+        check_cancelled(ctx)?;
+        wlan.connect(&guid, wlan_connection_mode_temporary_profile, &xml)?;
+        Ok(Self {
+            wlan,
+            connection,
+            previous_profile,
+        })
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        let guid = &self.connection.guid;
+        if let Some(profile) = &self.previous_profile {
+            match self.wlan.current(guid)? {
+                Some(current) if !self.connection.matches(&current) => return Ok(()),
+                None if self.wlan.state(guid)? != wlan_interface_state_disconnected => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if self
+                .wlan
+                .connect(guid, wlan_connection_mode_profile, profile)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        // WlanDisconnect targets the entire interface, not a specific connection request.
+        if self.connection.is_active(&self.wlan)? {
+            self.wlan.disconnect(guid)?;
+        }
+        Ok(())
+    }
+}
+
+fn temporary_profile(profile_name: &str, ssid: &str, password: &str) -> Vec<u16> {
     let hex: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
     let key = password
         .replace('&', "&amp;")
@@ -349,7 +397,7 @@ fn temporary_profile(ssid: &str, password: &str) -> Vec<u16> {
         .replace('>', "&gt;");
     format!(
         r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-<name>wifi-session</name><SSIDConfig><SSID><hex>{hex}</hex></SSID></SSIDConfig>
+<name>{profile_name}</name><SSIDConfig><SSID><hex>{hex}</hex></SSID></SSIDConfig>
 <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
 <MSM><security><authEncryption><authentication>WPA2PSK</authentication>
 <encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
@@ -361,52 +409,19 @@ fn temporary_profile(ssid: &str, password: &str) -> Vec<u16> {
     .collect()
 }
 
-struct Join<'a> {
-    wlan: &'a Wlan,
-    connection: &'a Connection,
-    previous: Option<WLAN_CONNECTION_ATTRIBUTES>,
-    associated: bool,
-}
-
-impl Drop for Join<'_> {
-    fn drop(&mut self) {
-        // WlanConnect queues work: even cancellation before association must cancel it.
-        // Never undo a subsequent user-initiated switch to a different network.
-        let guid = &self.connection.guid;
-        if let Ok(Some(current)) = self.wlan.current(guid) {
-            let still_previous = self.previous.as_ref().is_some_and(|old| {
-                old.wlanAssociationAttributes.dot11Ssid
-                    == current.wlanAssociationAttributes.dot11Ssid
-            });
-            if !self.connection.matches(&current) && (self.associated || !still_previous) {
-                return;
-            }
-        }
-        unsafe { WlanDisconnect(self.wlan.0, guid, None) };
-        if let Some(old) = &self.previous
-            && old.wlanConnectionMode != wlan_connection_mode_temporary_profile
-            && old.strProfileName[0] != 0
-        {
-            let _ = self
-                .wlan
-                .connect(guid, wlan_connection_mode_profile, &old.strProfileName);
-        }
-    }
-}
-
 fn gateway(guid: &GUID) -> Result<Option<Ipv4Addr>> {
     let mut luid = Default::default();
     let mut table = ptr::null_mut();
     unsafe {
-        win32(
+        win32_result(
             ConvertInterfaceGuidToLuid(guid, &mut luid).0,
             "ConvertInterfaceGuidToLuid",
         )?;
-        win32(
+        win32_result(
             GetIpForwardTable2(AF_INET, &mut table).0,
             "GetIpForwardTable2",
         )?;
-        // The API allocates NumEntries rows, not just the one in the C declaration.
+
         let rows = slice::from_raw_parts(
             ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
             (*table).NumEntries as usize,
@@ -420,7 +435,6 @@ fn gateway(guid: &GUID) -> Result<Option<Ipv4Addr>> {
                     && row.NextHop.Ipv4.sin_addr.S_un.S_addr != 0
             })
             .min_by_key(|row| row.Metric)
-            // S_addr already contains network-order bytes in memory.
             .map(|row| Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()));
         FreeMibTable(table.cast());
         Ok(best)
@@ -428,7 +442,6 @@ fn gateway(guid: &GUID) -> Result<Option<Ipv4Addr>> {
 }
 
 struct Hotspot(Publisher);
-
 impl Drop for Hotspot {
     fn drop(&mut self) {
         let _ = self.0.Stop();
@@ -444,53 +457,36 @@ impl Hotspot {
                 error.into()
             }
         })?;
+
         let advertisement = publisher.Advertisement()?;
         advertisement.SetIsAutonomousGroupOwnerEnabled(true)?;
+
         let legacy = advertisement.LegacySettings()?;
         legacy.SetIsEnabled(true)?;
         legacy.SetSsid(&HSTRING::from(&credentials.ssid))?;
+
         let credential = PasswordCredential::new()?;
         credential.SetPassword(&HSTRING::from(&credentials.password))?;
         legacy.SetPassphrase(&credential)?;
 
         check_cancelled(ctx)?;
-        let reason = Arc::new(Mutex::new(None));
-        let captured = Arc::clone(&reason);
-        let token = publisher.StatusChanged(
-            &TypedEventHandler::<Publisher, StatusChangedArgs>::new(move |_, args| {
-                if let Some(args) = args.as_ref() {
-                    *captured.lock().unwrap() = Some(args.Error()?);
-                }
-                Ok(())
-            }),
-        )?;
-
         let hotspot = Self(publisher);
-        let started = hotspot.0.Start().map_err(Error::from).and_then(|()| {
-            wait_ready(ctx, || match hotspot.0.Status()? {
-                PublisherStatus::Started => Ok(true),
-                PublisherStatus::Created => Ok(false),
-                status => match *reason.lock().unwrap() {
-                    Some(WiFiDirectError::ResourceInUse) => Err(Error::Busy),
-                    Some(WiFiDirectError::RadioNotAvailable) => {
-                        Err(Error::Platform("Wi-Fi radio is off or unavailable".into()))
-                    }
-                    _ => Err(Error::Platform(format!(
-                        "Wi-Fi Direct failed to start: {status:?}"
-                    ))),
-                },
-            })
-        });
-        let _ = hotspot.0.RemoveStatusChanged(token);
-        started?;
+        hotspot.0.Start()?;
+        wait_ready(ctx, || match hotspot.0.Status()? {
+            PublisherStatus::Started => Ok(true),
+            PublisherStatus::Created => Ok(false),
+            status => Err(Error::Platform(format!(
+                "Wi-Fi Direct failed to start: {status:?}"
+            ))),
+        })?;
         Ok(hotspot)
     }
 
     fn run(ctx: &Context) -> Result<()> {
         let credentials = Credentials::generate();
         let hotspot = Self::start(ctx, &credentials)?;
-        maintain(ctx, SessionData::Hotspot(credentials), || {
-            Ok(hotspot.0.Status()? == PublisherStatus::Started)
-        })
+        check_cancelled(ctx)?;
+        ctx.ready(SessionData::Hotspot(credentials))?;
+        monitor(ctx, || Ok(hotspot.0.Status()? == PublisherStatus::Started))
     }
 }

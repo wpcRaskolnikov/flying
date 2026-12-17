@@ -13,6 +13,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_location::{CLAuthorizationStatus, CLLocationManager};
 use objc2_core_wlan::{CWInterface, CWNetwork, CWPHYMode, CWSecurity, CWWiFiClient};
 use objc2_foundation::{NSBundle, NSString};
+use tauri::{AppHandle, Runtime};
 
 use crate::{
     Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
@@ -84,46 +85,68 @@ fn location_permission(request: bool) -> PermissionState {
     })
 }
 
-pub(crate) async fn permissions<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    request: bool,
-) -> Result<PermissionState> {
-    let deadline = Instant::now() + PERMISSION_TIMEOUT;
-    let mut ask = request;
-    loop {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = tx.send(location_permission(ask));
-        })
-        .map_err(|e| Error::Platform(e.to_string()))?;
-        let state = rx.await.map_err(|e| Error::Platform(e.to_string()))?;
-        if !request || state != PermissionState::Prompt || Instant::now() >= deadline {
-            return Ok(state);
-        }
-        ask = false;
-        tokio::time::sleep(ACTIVATION_POLL_INTERVAL).await;
+pub(crate) struct Backend<R: Runtime> {
+    app: AppHandle<R>,
+}
+
+impl<R: Runtime> Clone for Backend<R> {
+    fn clone(&self) -> Self {
+        Self::new(&self.app)
     }
 }
 
-pub(crate) async fn capabilities() -> Result<Capabilities> {
-    blocking(|| {
-        let has_adapter = adapter().is_some();
-        Ok(Capabilities {
-            has_adapter,
-            connect: has_adapter,
-            hotspot: Some(false),
-        })
-    })
-    .await
-}
+impl<R: Runtime> Backend<R> {
+    pub(crate) fn new(app: &AppHandle<R>) -> Self {
+        Self { app: app.clone() }
+    }
 
-pub(crate) async fn run(ctx: Context, request: Request) -> Result<()> {
-    let Request::Connect(credentials) = request;
-    blocking(move || {
-        let session = Session::connect(&ctx, credentials)?;
-        session.serve(&ctx)
-    })
-    .await
+    pub(crate) async fn check_permissions(&self) -> Result<PermissionState> {
+        self.permissions(false).await
+    }
+
+    pub(crate) async fn request_permissions(&self) -> Result<PermissionState> {
+        self.permissions(true).await
+    }
+
+    async fn permissions(&self, request: bool) -> Result<PermissionState> {
+        let deadline = Instant::now() + PERMISSION_TIMEOUT;
+        let mut ask = request;
+        loop {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.app
+                .run_on_main_thread(move || {
+                    let _ = tx.send(location_permission(ask));
+                })
+                .map_err(|e| Error::Platform(e.to_string()))?;
+            let state = rx.await.map_err(|e| Error::Platform(e.to_string()))?;
+            if !request || state != PermissionState::Prompt || Instant::now() >= deadline {
+                return Ok(state);
+            }
+            ask = false;
+            tokio::time::sleep(ACTIVATION_POLL_INTERVAL).await;
+        }
+    }
+
+    pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
+        blocking(|| {
+            let has_adapter = adapter().is_some();
+            Ok(Capabilities {
+                has_adapter,
+                connect: has_adapter,
+                hotspot: Some(false),
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
+        let Request::Connect(credentials) = request;
+        blocking(move || {
+            let session = Session::connect(&ctx, credentials)?;
+            session.serve(&ctx)
+        })
+        .await
+    }
 }
 
 fn supports_wpa2(network: &CWNetwork) -> bool {

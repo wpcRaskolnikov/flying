@@ -1,4 +1,7 @@
-use crate::{Capabilities, Context, Credentials, Error, Request, Result, SessionData, WifiMode};
+use crate::{
+    Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
+    WifiMode,
+};
 use nmrs::raw::zbus::{
     self, Proxy,
     proxy::{Builder, CacheProperties},
@@ -111,26 +114,63 @@ async fn acquire_device(
     Err(Error::Busy)
 }
 
-pub(crate) async fn capabilities() -> Result<Capabilities> {
-    let manager = NetworkManager::new().await?;
-    let devices = manager.list_wifi_devices().await?;
-    let mut caps = Capabilities {
-        has_adapter: !devices.is_empty(),
-        connect: false,
-        hotspot: Some(false),
-    };
-    for device in devices.iter().filter(|device| device.managed) {
-        caps.connect = true;
-        match supports_ap(&manager, device).await {
-            Some(true) => {
-                caps.hotspot = Some(true);
-                break;
-            }
-            None => caps.hotspot = None,
-            Some(false) => {}
-        }
+#[derive(Clone)]
+pub(crate) struct Backend;
+
+impl Backend {
+    pub(crate) async fn check_permissions(&self) -> Result<PermissionState> {
+        Ok(PermissionState::Granted)
     }
-    Ok(caps)
+
+    pub(crate) async fn request_permissions(&self) -> Result<PermissionState> {
+        self.check_permissions().await
+    }
+
+    pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
+        let manager = NetworkManager::new().await?;
+        let devices = manager.list_wifi_devices().await?;
+        let mut caps = Capabilities {
+            has_adapter: !devices.is_empty(),
+            connect: false,
+            hotspot: Some(false),
+        };
+        for device in devices.iter().filter(|device| device.managed) {
+            caps.connect = true;
+            match supports_ap(&manager, device).await {
+                Some(true) => {
+                    caps.hotspot = Some(true);
+                    break;
+                }
+                None => caps.hotspot = None,
+                Some(false) => {}
+            }
+        }
+        Ok(caps)
+    }
+
+    pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut session = ctx
+            .run_until_cancelled(Session::prepare(&request))
+            .await
+            .ok_or(Error::Cancelled)??;
+        let result = async {
+            let (active, data) = ctx
+                .run_until_cancelled(session.start(request))
+                .await
+                .ok_or(Error::Cancelled)??;
+            ctx.ready(data)?;
+            ctx.run_until_cancelled(monitor(&active))
+                .await
+                .unwrap_or(Ok(()))
+        }
+        .await;
+        let _ = timeout(DBUS_TIMEOUT, session.cleanup()).await;
+        result
+    }
 }
 
 async fn object_path(proxy: &Proxy<'_>, property: &str) -> Option<OwnedObjectPath> {
@@ -319,28 +359,4 @@ impl Session {
             .call::<_, _, ()>("DeactivateConnection", &(active,))
             .await;
     }
-}
-
-pub(crate) async fn run(ctx: Context, request: Request) -> Result<()> {
-    if ctx.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-
-    let mut session = ctx
-        .run_until_cancelled(Session::prepare(&request))
-        .await
-        .ok_or(Error::Cancelled)??;
-    let result = async {
-        let (active, data) = ctx
-            .run_until_cancelled(session.start(request))
-            .await
-            .ok_or(Error::Cancelled)??;
-        ctx.ready(data)?;
-        ctx.run_until_cancelled(monitor(&active))
-            .await
-            .unwrap_or(Ok(()))
-    }
-    .await;
-    let _ = timeout(DBUS_TIMEOUT, session.cleanup()).await;
-    result
 }

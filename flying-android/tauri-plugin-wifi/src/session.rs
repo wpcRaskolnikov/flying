@@ -314,9 +314,6 @@ impl Drop for SessionLease {
 #[must_use = "dropping the connection requests disconnection"]
 pub struct WifiConnection<R: Runtime> {
     pub(crate) lease: SessionLease,
-    #[cfg(target_os = "android")]
-    pub(crate) android: crate::platform::AndroidWifi<R>,
-    #[cfg(not(target_os = "android"))]
     pub(crate) runtime: std::marker::PhantomData<fn() -> R>,
 }
 
@@ -334,14 +331,9 @@ impl<R: Runtime> WifiConnection<R> {
 
     async fn query_gateway(&self, wait: bool) -> Result<Option<Ipv4Addr>> {
         let (connection, ctx) = self.lease.sessions.connection(self.lease.id)?;
-        #[cfg(target_os = "android")]
-        let _ = connection;
 
         let query = async {
             loop {
-                #[cfg(target_os = "android")]
-                let ip = self.android.gateway_ip(self.lease.id).await?;
-                #[cfg(not(target_os = "android"))]
                 let ip = connection.gateway_ip().await?;
                 if !wait || ip.is_some() {
                     return Ok(ip);
