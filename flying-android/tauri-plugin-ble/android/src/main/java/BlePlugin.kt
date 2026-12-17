@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
@@ -38,7 +39,28 @@ private class ConnectionSession(
     val request: BluetoothUUID,
     val response: BluetoothUUID,
     val scope: CoroutineScope
-)
+) {
+    suspend fun awaitIndications() {
+        // SimpleDroidBLE's callbackFlow starts the CCCD write asynchronously. Only a
+        // confirmed indication bit (0x0002, little-endian) permits the first BTP write.
+        val cccd = BluetoothUUID("00002902-0000-1000-8000-00805f9b34fb")
+        var lastError: SimpleDroidBleException? = null
+        repeat(20) {
+            delay(100)
+            if (!peer.isConnected) throw Disconnected()
+            val value = try {
+                peer.read(service, response, cccd)
+            } catch (error: SimpleDroidBleException) {
+                // Android may reject the read while the descriptor write is pending.
+                lastError = error
+                return@repeat
+            }
+            if (value.size == 2 && (value[0].toInt() and 0x02) != 0) return
+            lastError = null
+        }
+        throw IllegalStateException("BLE indication subscription not confirmed for $response", lastError)
+    }
+}
 
 private class ServerSession(
     val id: Long,
@@ -351,12 +373,19 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                                 emit("indicated", mapOf("id" to id, "data" to data.toU8List()))
                             }
                         }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        // This collector outlives connect(), so launchCommand cannot catch its failures.
+                        Log.w("BlePlugin", "BLE indication failed for connection $id", error)
                     } finally {
                         if (connections[id] === session) {
                             releaseConnection(id, notify = true)
                         }
                     }
                 }
+                session.awaitIndications()
+                if (connections[id] !== session) throw Disconnected()
                 peer.mtu
             } catch (error: Throwable) {
                 releaseConnection(id, notify = false)
