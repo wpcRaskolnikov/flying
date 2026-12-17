@@ -1,3 +1,8 @@
+mod btp;
+mod identity;
+
+use identity::DeviceKind;
+pub use identity::NearbyPeerDto;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -5,19 +10,15 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ring::aead::{self, AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::{agreement, hkdf, rand as ring_rand};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Listener, Manager, State};
-use tauri_plugin_ble::{
-    BleExt, BlePeer, DeviceKind, DisconnectPeerRequest, EVENT_PEER_DISCOVERED,
-    EVENT_SIGNAL_RECEIVED, IncomingSignalEvent, LocalDeviceInfo, ReplySignalRequest,
-    SendSignalRequest,
-};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_ble::{BleExt, PermissionState};
 use tauri_plugin_store::StoreExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::hotspot::{self, Endpoint, HotspotCredentials, WifiRoles};
@@ -27,7 +28,7 @@ use crate::nearby_service::NearbyService;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
 #[cfg(target_os = "android")]
-use tauri_plugin_android_overlay::{AndroidOverlayExt, PermissionState};
+use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -64,22 +65,18 @@ enum SignalMessage {
         sender_device_id: String,
         sender_name: String,
         sender_os: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        wifi: Option<WifiRoles>,
+        wifi: WifiRoles,
         file_name: String,
         total_size: u64,
         is_folder: bool,
         x25519_pubkey: String,
     },
     TransferDecision {
-        request_id: String,
         accepted: bool,
-        receiver_os: String,
+        #[serde(default)]
+        sender_hosts: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         x25519_pubkey: Option<String>,
-        /// "receiver" | "sender"
-        #[serde(skip_serializing_if = "Option::is_none")]
-        hotspot_host: Option<String>,
         /// AES-256-GCM encrypted `HotspotCredentials` when receiver hosts the SoftAP.
         #[serde(skip_serializing_if = "Option::is_none")]
         hotspot_enc: Option<String>,
@@ -88,41 +85,18 @@ enum SignalMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         setup_failed: bool,
     },
-    /// Sent by Sender over the kept-alive BLE link when Sender is chosen as the SoftAP Host.
     HotspotReady {
-        request_id: String,
         hotspot_enc: String,
     },
-    HotspotFailed {
-        request_id: String,
-    },
+    HotspotFailed,
+    // BTP send only queues a message. Keep the link alive until the receiver
+    // has actually obtained the last signal, including all its fragments.
+    HotspotReceived,
 }
 
 // ---------------------------------------------------------------------------
 // Frontend / Tauri IPC DTOs
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NearbyPeerDto {
-    pub device_id: String,
-    pub name: String,
-    pub kind: DeviceKind,
-    pub ble_address: String,
-    pub rssi: i16,
-}
-
-impl From<&BlePeer> for NearbyPeerDto {
-    fn from(p: &BlePeer) -> Self {
-        Self {
-            device_id: p.device_id.clone(),
-            name: p.name.clone(),
-            kind: p.device_kind,
-            ble_address: p.ble_address.clone(),
-            rssi: p.rssi,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,7 +130,7 @@ impl IncomingTransferRequest<'_> {
     fn message(&self) -> String {
         let kind = if self.is_folder { "folder" } else { "file" };
         let mut sender = self.sender_name.to_owned();
-        if !self.sender_os.trim().is_empty() {
+        if !self.sender_os.is_empty() {
             sender.push_str(&format!(" ({})", self.sender_os));
         }
         let mut message = format!("{sender} wants to send {kind}:\n\n{}", self.file_name);
@@ -197,7 +171,7 @@ pub struct NearbyReceiveStatusEvent {
 // ---------------------------------------------------------------------------
 
 struct TrackedPeer {
-    peer: BlePeer,
+    peer: NearbyPeerDto,
     last_seen: Instant,
 }
 
@@ -207,33 +181,34 @@ struct NearbyConfig {
     enabled: bool,
 }
 
+struct Discovery {
+    stop: oneshot::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<Result<(), String>>,
+}
+
 pub struct NearbyState {
     config: StdMutex<NearbyConfig>,
-    running: StdMutex<bool>,
+    running: watch::Sender<bool>,
     last_error: StdMutex<Option<String>>,
-    lifecycle_lock: AsyncMutex<()>,
+    discovery: AsyncMutex<Option<Discovery>>,
     peers: StdMutex<HashMap<String, TrackedPeer>>,
     pending_incoming: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
-    // GATT has one reply slot and changing networks would interrupt another transfer.
+    // Changing Wi-Fi networks would interrupt another transfer.
     transfer_lock: Arc<AsyncMutex<()>>,
     active_outbound_peer: StdMutex<Option<String>>,
-    /// Receivers waiting for a Sender-hosted `HotspotReady { request_id, hotspot_enc }` message.
-    pending_hotspot_ready: StdMutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
 }
 
 impl NearbyState {
     pub fn new(app: &AppHandle) -> Self {
-        let config = load_or_init_config(app);
         Self {
-            config: StdMutex::new(config),
-            running: StdMutex::new(false),
+            config: StdMutex::new(load_or_init_config(app)),
+            running: watch::channel(false).0,
             last_error: StdMutex::new(None),
-            lifecycle_lock: AsyncMutex::new(()),
+            discovery: AsyncMutex::new(None),
             peers: StdMutex::new(HashMap::new()),
             pending_incoming: StdMutex::new(HashMap::new()),
             transfer_lock: Arc::new(AsyncMutex::new(())),
             active_outbound_peer: StdMutex::new(None),
-            pending_hotspot_ready: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -243,84 +218,66 @@ impl NearbyState {
             .lock()
             .unwrap()
             .values()
-            .map(|t| NearbyPeerDto::from(&t.peer))
+            .map(|t| t.peer.clone())
             .collect();
         list.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.name.cmp(&b.name)));
         list
     }
 
-    fn lookup_peer(&self, device_id: &str) -> Option<BlePeer> {
+    fn lookup_peer(&self, device_id: &str) -> Option<NearbyPeerDto> {
         self.peers
             .lock()
             .unwrap()
-            .get(&device_id.to_ascii_lowercase())
+            .get(device_id)
             .map(|t| t.peer.clone())
     }
 }
 
 fn is_placeholder_name(name: &str) -> bool {
-    name.trim().is_empty() || name.starts_with("Flying-")
+    name.starts_with("Flying-")
 }
 
-/// Inserts or merges a discovered BLE peer while deduplicating:
-/// 1. Same BLE address seen once without ManufacturerData (`Flying-xxxx`) and once with ManufacturerData;
-/// 2. Windows/macOS RPA address rotations (same real hostname with `DeviceKind::Unknown`);
-/// 3. Preserving a previously resolved real device name over a transient `Flying-xxxx` placeholder.
-fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: BlePeer) {
-    let incoming_addr = incoming.ble_address.trim().to_ascii_lowercase();
-    let mut target_key = incoming.device_id.to_ascii_lowercase();
+/// Inserts or merges a discovered BLE peer while deduplicating transient packets
+/// without ManufacturerData and Windows/macOS RPA address rotations.
+fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: NearbyPeerDto) {
+    let mut target_key = incoming.device_id.clone();
 
-    // 1. Check if the same BLE address already exists under another device_id
     let same_addr_key = map
         .iter()
         .find(|(k, v)| {
             **k != target_key
                 && v.peer
                     .ble_address
-                    .trim()
-                    .eq_ignore_ascii_case(&incoming_addr)
+                    .eq_ignore_ascii_case(&incoming.ble_address)
         })
         .map(|(k, _)| k.clone());
 
-    if let Some(old_key) = same_addr_key {
-        if let Some(old) = map.remove(&old_key) {
-            // If the existing entry already has a real ManufacturerData ID (Desktop/Mobile)
-            // and this packet temporarily lacked ManufacturerData (Unknown), keep the real ID & kind.
-            if old.peer.device_kind != DeviceKind::Unknown
-                && incoming.device_kind == DeviceKind::Unknown
-            {
-                incoming.device_id = old.peer.device_id;
-                incoming.device_kind = old.peer.device_kind;
-                target_key = old_key;
-            }
-            if is_placeholder_name(&incoming.name) && !is_placeholder_name(&old.peer.name) {
-                incoming.name = old.peer.name;
-            }
+    if let Some(old_key) = same_addr_key
+        && let Some(old) = map.remove(&old_key)
+    {
+        if old.peer.kind != DeviceKind::Unknown && incoming.kind == DeviceKind::Unknown {
+            incoming.device_id = old.peer.device_id;
+            incoming.kind = old.peer.kind;
+            target_key = old_key;
+        }
+        if is_placeholder_name(&incoming.name) && !is_placeholder_name(&old.peer.name) {
+            incoming.name = old.peer.name;
         }
     }
 
-    // 2. For peers without ManufacturerData (e.g. Windows/macOS), merge rotated RPA addresses
-    // sharing the same real advertised hostname so one machine never shows up twice.
-    if incoming.device_kind == DeviceKind::Unknown && !is_placeholder_name(&incoming.name) {
-        let stale_rpa_keys: Vec<String> = map
-            .iter()
-            .filter(|(k, v)| {
-                **k != target_key
-                    && v.peer.device_kind == DeviceKind::Unknown
-                    && v.peer.name.eq_ignore_ascii_case(&incoming.name)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for stale in stale_rpa_keys {
-            map.remove(&stale);
-        }
+    if incoming.kind == DeviceKind::Unknown && !is_placeholder_name(&incoming.name) {
+        map.retain(|k, v| {
+            *k == target_key
+                || v.peer.kind != DeviceKind::Unknown
+                || !v.peer.name.eq_ignore_ascii_case(&incoming.name)
+        });
     }
 
-    // 3. Preserve previously known real name for the same device_id
-    if let Some(existing) = map.get(&target_key) {
-        if is_placeholder_name(&incoming.name) && !is_placeholder_name(&existing.peer.name) {
-            incoming.name = existing.peer.name.clone();
-        }
+    if let Some(existing) = map.get(&target_key)
+        && is_placeholder_name(&incoming.name)
+        && !is_placeholder_name(&existing.peer.name)
+    {
+        incoming.name = existing.peer.name.clone();
     }
 
     map.insert(
@@ -340,35 +297,6 @@ pub fn setup(app: &AppHandle) {
     let state = Arc::new(NearbyState::new(app));
     app.manage(state.clone());
 
-    // 1. Listen for BLE peer discoveries
-    let app_peer = app.clone();
-    let state_peer = state.clone();
-    app.listen(EVENT_PEER_DISCOVERED, move |event| {
-        if let Ok(peer) = serde_json::from_str::<BlePeer>(event.payload()) {
-            {
-                let mut map = state_peer.peers.lock().unwrap();
-                upsert_tracked_peer(&mut map, peer);
-            }
-            let list = state_peer.snapshot_peers();
-            let _ = app_peer.emit(EVENT_PEERS_UPDATED, list);
-        }
-    });
-
-    // 2. Listen for inbound BLE GATT signals (TransferOffer / HotspotReady)
-    let app_signal = app.clone();
-    let state_signal = state.clone();
-    app.listen(EVENT_SIGNAL_RECEIVED, move |event| {
-        let Ok(incoming) = serde_json::from_str::<IncomingSignalEvent>(event.payload()) else {
-            return;
-        };
-        let app_handle = app_signal.clone();
-        let state_ref = state_signal.clone();
-        tauri::async_runtime::spawn(async move {
-            handle_inbound_signal(app_handle, state_ref, incoming.payload).await;
-        });
-    });
-
-    // 3. Background peer TTL expiration sweep
     let app_sweep = app.clone();
     let state_sweep = state.clone();
     tauri::async_runtime::spawn(async move {
@@ -387,39 +315,12 @@ pub fn setup(app: &AppHandle) {
                 map.len() != before
             };
             if changed {
-                let list = state_sweep.snapshot_peers();
-                let _ = app_sweep.emit(EVENT_PEERS_UPDATED, list);
+                let _ = app_sweep.emit(EVENT_PEERS_UPDATED, state_sweep.snapshot_peers());
             }
         }
     });
 
-    tauri::async_runtime::spawn(watch_ble_recovery(app.clone(), state.clone()));
-
-    // 4. Auto-start BLE advertising + scanning immediately if enabled and permissions are granted
-    let app_auto = app.clone();
-    let state_auto = state.clone();
-    tauri::async_runtime::spawn(async move {
-        let enabled = state_auto.config.lock().unwrap().enabled;
-        if !enabled {
-            return;
-        }
-        match app_auto.ble().check_permissions().await {
-            Ok(perm) if perm.granted && perm.bluetooth_enabled => {
-                if let Err(e) = start_ble_internal(&app_auto, &state_auto, false).await {
-                    warn!("Nearby BLE auto-start failed: {e}");
-                }
-            }
-            Ok(perm) => {
-                debug!(
-                    "Skipping Nearby BLE auto-start (granted={}, bluetooth_enabled={})",
-                    perm.granted, perm.bluetooth_enabled
-                );
-            }
-            Err(e) => {
-                warn!("Failed to check BLE permissions during startup: {e}");
-            }
-        }
-    });
+    tauri::async_runtime::spawn(watch_ble_recovery(app.clone(), state));
 }
 
 // ---------------------------------------------------------------------------
@@ -439,11 +340,8 @@ pub async fn nearby_start(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.enabled = true;
-    }
-    save_bool_setting(&app, KEY_NEARBY_ENABLED, true);
+    state.config.lock().unwrap().enabled = true;
+    save_setting(&app, KEY_NEARBY_ENABLED, true);
 
     start_ble_internal(&app, state.inner(), true).await?;
     build_service_state(&app, state.inner()).await
@@ -454,11 +352,8 @@ pub async fn nearby_stop(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.enabled = false;
-    }
-    save_bool_setting(&app, KEY_NEARBY_ENABLED, false);
+    state.config.lock().unwrap().enabled = false;
+    save_setting(&app, KEY_NEARBY_ENABLED, false);
 
     stop_ble_internal(&app, state.inner()).await?;
     build_service_state(&app, state.inner()).await
@@ -479,28 +374,25 @@ pub async fn nearby_update_config(
         if let Some(name) = device_name {
             let trimmed = name.trim().to_string();
             if !trimmed.is_empty() && trimmed != cfg.device_name {
-                cfg.device_name = trimmed.clone();
-                save_string_setting(&app, KEY_DEVICE_NAME, &trimmed);
+                save_setting(&app, KEY_DEVICE_NAME, trimmed.as_str());
+                cfg.device_name = trimmed;
                 name_changed = true;
             }
         }
-        if let Some(en) = enabled {
-            if en != cfg.enabled {
-                cfg.enabled = en;
-                save_bool_setting(&app, KEY_NEARBY_ENABLED, en);
-                desired_enabled = Some(en);
-            }
+        if let Some(en) = enabled
+            && en != cfg.enabled
+        {
+            cfg.enabled = en;
+            save_setting(&app, KEY_NEARBY_ENABLED, en);
+            desired_enabled = Some(en);
         }
     }
 
     match desired_enabled {
-        Some(false) => {
-            stop_ble_internal(&app, state.inner()).await?;
-        }
-        Some(true) => {
-            start_ble_internal(&app, state.inner(), true).await?;
-        }
-        None if name_changed && *state.running.lock().unwrap() => {
+        Some(false) => stop_ble_internal(&app, state.inner()).await?,
+        Some(true) => start_ble_internal(&app, state.inner(), true).await?,
+        None if name_changed && *state.running.borrow() => {
+            release_discovery(&mut *state.discovery.lock().await).await?;
             start_ble_internal(&app, state.inner(), false).await?;
         }
         None => {}
@@ -521,12 +413,10 @@ pub async fn nearby_open_background_settings(app: AppHandle) -> Result<(), Strin
 #[tauri::command]
 pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    {
-        app.android_overlay()
-            .request_permissions()
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    app.android_overlay()
+        .request_permissions()
+        .await
+        .map_err(|e| e.to_string())?;
     #[cfg(not(target_os = "android"))]
     let _ = app;
     Ok(())
@@ -554,7 +444,7 @@ pub async fn nearby_send_to_peer(
     device_id: String,
     file_uri: String,
 ) -> Result<String, String> {
-    if !*state.running.lock().unwrap() {
+    if !*state.running.borrow() {
         return Err("Nearby discovery is not running".into());
     }
     let permit = state
@@ -576,7 +466,7 @@ pub async fn nearby_send_to_peer(
 
     let req_id_ret = request_id.clone();
     let state_clone = state.inner().clone();
-    let peer_key = peer.device_id.to_ascii_lowercase();
+    let peer_key = peer.device_id.clone();
     *state_clone.active_outbound_peer.lock().unwrap() = Some(peer_key.clone());
 
     tauri::async_runtime::spawn(async move {
@@ -589,7 +479,7 @@ pub async fn nearby_send_to_peer(
             total_size,
             is_folder,
         };
-        let transfer = Transfer {
+        let mut transfer = Transfer {
             app: &app,
             request,
             direction: Direction::Send {
@@ -599,7 +489,6 @@ pub async fn nearby_send_to_peer(
         };
         transfer.run(&state_clone).await;
 
-        // Refresh `last_seen` when releasing the peer so it stays visible while resuming BLE ADV.
         if let Some(tracked) = state_clone.peers.lock().unwrap().get_mut(&peer_key) {
             tracked.last_seen = Instant::now();
         }
@@ -615,99 +504,35 @@ pub async fn nearby_send_to_peer(
 // ---------------------------------------------------------------------------
 
 async fn watch_ble_recovery(app: AppHandle, state: Arc<NearbyState>) {
-    // Coalesce adapter broadcasts while a transfer owns the GATT reply slot.
-    #[cfg(target_os = "android")]
-    let (tx, mut rx) = mpsc::channel(1);
-    #[cfg(target_os = "android")]
-    if let Err(e) = app
-        .ble()
-        .on_recovery_needed(move || {
-            let _ = tx.try_send(());
-        })
-        .await
-    {
-        warn!("Could not register BLE recovery listener: {e}");
-        return;
-    }
-    #[cfg(desktop)]
-    let mut awaiting_power = true;
+    let mut running = state.running.subscribe();
     loop {
-        #[cfg(target_os = "android")]
-        if rx.recv().await.is_none() {
-            return;
-        }
-        #[cfg(desktop)]
-        {
-            // When Bluetooth was off at startup or after teardown there is no live
-            // adapter event stream. Also catch lost advertisements after sleep.
-            let running = *state.running.lock().unwrap();
-            let interval = Duration::from_secs(if running { 15 } else { 5 });
-            let event = tokio::time::timeout(interval, app.ble().wait_for_recovery())
-                .await
-                .is_ok();
-            if !state.config.lock().unwrap().enabled {
-                awaiting_power = true;
-                continue;
-            }
-            let running = *state.running.lock().unwrap();
-            if running {
-                // Incoming offers use try_lock. Don't occupy the transfer slot for
-                // routine health probes; recheck under both locks before restarting.
-                if matches!(app.ble().peripheral_healthy().await, Ok(true)) {
-                    continue;
-                }
-            } else if !event {
-                let Ok(perm) = app.ble().check_permissions().await else {
-                    continue;
-                };
-                if !perm.bluetooth_enabled {
-                    awaiting_power = true;
-                    continue;
-                }
-                // Avoid repeatedly trying to start GATT on unsupported controllers.
-                if !awaiting_power {
-                    continue;
-                }
-            }
-            awaiting_power = false;
-        }
-        for delay in [0, 1, 3, 8] {
-            if delay != 0 {
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-            }
-            let _transfer = state.transfer_lock.lock().await;
-            let _guard = state.lifecycle_lock.lock().await;
-            if !state.config.lock().unwrap().enabled {
+        if *running.borrow_and_update() {
+            if running.changed().await.is_err() {
                 break;
             }
-            // A user restart or a disconnect may already have restored advertising.
-            if matches!(app.ble().peripheral_healthy().await, Ok(true)) {
-                break;
+        } else {
+            if state.config.lock().unwrap().enabled
+                && matches!(
+                    app.ble().check_permissions().await,
+                    Ok(PermissionState::Granted)
+                )
+                && app.ble().is_enabled().await.unwrap_or(false)
+                && let Ok(_transfer) = state.transfer_lock.try_lock()
+                && let Err(e) = start_ble_internal(&app, &state, false).await
+            {
+                warn!("Nearby BLE unavailable: {e}");
             }
-            let Ok(perm) = app.ble().check_permissions().await else {
-                continue;
-            };
-            if !perm.granted || !perm.bluetooth_enabled {
-                #[cfg(desktop)]
-                {
-                    awaiting_power = true;
-                }
-                let running = *state.running.lock().unwrap();
-                if running && let Err(e) = stop_ble_locked(&app, &state).await {
-                    warn!("Could not release inactive BLE resources: {e}");
-                }
-                let _ = app.emit("nearby-availability-changed", ());
-                break;
-            }
-            info!("Restoring Nearby BLE advertising and GATT server");
-            let result = start_ble_locked(&app, &state, false).await;
-            let _ = app.emit("nearby-availability-changed", ());
-            match result {
-                Ok(()) => break,
-                Err(e) => warn!("BLE recovery failed: {e}"),
-            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
+}
+
+async fn release_discovery(slot: &mut Option<Discovery>) -> Result<(), String> {
+    if let Some(Discovery { stop, task }) = slot.take() {
+        let _ = stop.send(());
+        task.await.map_err(|e| e.to_string())??;
+    }
+    Ok(())
 }
 
 async fn start_ble_internal(
@@ -715,87 +540,96 @@ async fn start_ble_internal(
     state: &Arc<NearbyState>,
     request_perms: bool,
 ) -> Result<(), String> {
-    let guard = state.lifecycle_lock.lock().await;
-    // Auto-start may have been queued before a notification action disabled Nearby.
-    if !state.config.lock().unwrap().enabled {
+    let mut slot = state.discovery.lock().await;
+    if !state.config.lock().unwrap().enabled || *state.running.borrow() {
         return Ok(());
     }
-    let result = start_ble_locked(app, state, request_perms).await;
-    drop(guard);
-
+    let _ = release_discovery(&mut slot).await;
+    let result = start_ble(app, state, request_perms).await;
+    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
+    *slot = Some(result?);
+    drop(slot);
     #[cfg(target_os = "android")]
-    if result.is_ok() && request_perms {
+    if request_perms {
         crate::nearby_service::request_notifications(app).await;
     }
-    result
-}
-
-async fn start_ble_locked(
-    app: &AppHandle,
-    state: &NearbyState,
-    request_perms: bool,
-) -> Result<(), String> {
-    let result = start_ble(app, state, request_perms).await;
-    *state.running.lock().unwrap() = result.is_ok();
-    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
-    #[cfg(target_os = "android")]
-    app.state::<NearbyService>().set_listening(result.is_ok());
-    result
+    Ok(())
 }
 
 async fn start_ble(
     app: &AppHandle,
-    state: &NearbyState,
+    state: &Arc<NearbyState>,
     request_perms: bool,
-) -> Result<(), String> {
-    let perm = if request_perms {
-        app.ble()
-            .request_permissions()
-            .await
-            .map_err(|e| e.to_string())?
+) -> Result<Discovery, String> {
+    let ble = app.ble();
+    let permission = if request_perms {
+        ble.request_permissions().await
     } else {
-        app.ble()
-            .check_permissions()
-            .await
-            .map_err(|e| e.to_string())?
+        ble.check_permissions().await
     };
-
-    if !perm.granted {
+    if permission.map_err(|e| e.to_string())? != PermissionState::Granted {
         return Err("Bluetooth permissions not granted".into());
     }
-    if !perm.bluetooth_enabled {
+    if !ble.is_enabled().await.map_err(|e| e.to_string())? {
         return Err("Bluetooth is turned off".into());
     }
-
-    let info = {
+    let (local_id, options) = {
         let cfg = state.config.lock().unwrap();
-        LocalDeviceInfo {
-            device_id: cfg.device_id.clone(),
-            name: cfg.device_name.clone(),
-            device_kind: local_device_kind(),
-        }
+        (
+            cfg.device_id.clone(),
+            identity::advertising(&cfg.device_id, &cfg.device_name),
+        )
     };
-
-    app.ble().start(info).await.map_err(|e| e.to_string())?;
-    info!("Nearby BLE discovery & GATT signaling started");
-    Ok(())
+    let mut server = ble
+        .start_peripheral(options)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut scan = ble
+        .start_scan(&[identity::SERVICE])
+        .await
+        .map_err(|e| e.to_string())?;
+    let (stop, stopped) = oneshot::channel();
+    let app = app.clone();
+    let state = state.clone();
+    state.running.send_replace(true);
+    #[cfg(target_os = "android")]
+    app.state::<NearbyService>().set_listening(true);
+    let _ = app.emit("nearby-availability-changed", ());
+    info!("Nearby BLE discovery and BTP signaling started");
+    let task = tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = stopped => (),
+            _ = async {
+                while let Some(report) = scan.recv().await {
+                    let peer = identity::peer(report);
+                    if peer.device_id == local_id { continue; }
+                    upsert_tracked_peer(&mut state.peers.lock().unwrap(), peer);
+                    let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
+                }
+            } => (),
+            _ = btp::serve(&mut server, |channel| {
+                tauri::async_runtime::spawn(handle_inbound_signal(app.clone(), state.clone(), channel));
+            }) => (),
+        }
+        state.running.send_replace(false);
+        #[cfg(target_os = "android")]
+        app.state::<NearbyService>().set_listening(false);
+        state.peers.lock().unwrap().clear();
+        let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
+        let (scan, server) = tokio::join!(scan.stop(), server.stop());
+        let result = scan.and(server).map_err(|e| e.to_string());
+        *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
+        let _ = app.emit("nearby-availability-changed", ());
+        result
+    });
+    Ok(Discovery { stop, task })
 }
 
 async fn stop_ble_internal(app: &AppHandle, state: &Arc<NearbyState>) -> Result<(), String> {
-    let _guard = state.lifecycle_lock.lock().await;
-    let result = stop_ble_locked(app, state).await;
+    let mut slot = state.discovery.lock().await;
+    let result = release_discovery(&mut slot).await;
     let _ = app.emit("nearby-stopped", ());
     result
-}
-
-async fn stop_ble_locked(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
-    *state.running.lock().unwrap() = false;
-    let res = app.ble().stop().await.map_err(|e| e.to_string());
-    #[cfg(target_os = "android")]
-    app.state::<NearbyService>().set_listening(false);
-    state.peers.lock().unwrap().clear();
-    let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
-    res
 }
 
 #[cfg(target_os = "android")]
@@ -810,12 +644,16 @@ async fn build_service_state(
     app: &AppHandle,
     state: &Arc<NearbyState>,
 ) -> Result<NearbyServiceState, String> {
-    let perm = app.ble().check_permissions().await.unwrap_or_default();
+    let permissions_granted = matches!(
+        app.ble().check_permissions().await,
+        Ok(PermissionState::Granted)
+    );
+    let bluetooth_enabled = app.ble().is_enabled().await.unwrap_or(false);
     let (enabled, device_id, device_name) = {
         let cfg = state.config.lock().unwrap();
         (cfg.enabled, cfg.device_id.clone(), cfg.device_name.clone())
     };
-    let running = *state.running.lock().unwrap();
+    let running = *state.running.borrow();
     #[cfg(target_os = "android")]
     let (overlay_granted, background_status) = if running {
         tokio::join!(
@@ -825,29 +663,27 @@ async fn build_service_state(
     } else {
         (overlay_granted(app).await, None)
     };
-    let error = state.last_error.lock().unwrap().clone();
-    let peers = state.snapshot_peers();
 
     Ok(NearbyServiceState {
         enabled,
         running,
         device_id,
         device_name,
-        bluetooth_enabled: perm.bluetooth_enabled,
-        permissions_granted: perm.granted,
+        bluetooth_enabled,
+        permissions_granted,
         #[cfg(target_os = "android")]
         overlay_granted,
         #[cfg(target_os = "android")]
         background_status,
         #[cfg(not(target_os = "android"))]
         overlay_granted: true,
-        peers,
-        error,
+        peers: state.snapshot_peers(),
+        error: state.last_error.lock().unwrap().clone(),
     })
 }
 
 // ---------------------------------------------------------------------------
-// Inbound transfer flow (Receiver) — pure SoftAP
+// Inbound & outbound transfer flow — pure SoftAP
 // ---------------------------------------------------------------------------
 
 async fn confirm_incoming_transfer(
@@ -871,7 +707,6 @@ async fn confirm_incoming_transfer(
         }
     }
 
-    // Only callback-based dialogs need a pending response channel.
     let (tx, rx) = oneshot::channel();
     state
         .pending_incoming
@@ -880,8 +715,7 @@ async fn confirm_incoming_transfer(
         .insert(request.request_id.to_owned(), tx);
 
     #[cfg(target_os = "android")]
-    if let Err(e) = app.emit(EVENT_INCOMING_REQUEST, &request) {
-        warn!("Failed to display in-app confirmation: {e}");
+    if app.emit(EVENT_INCOMING_REQUEST, &request).is_err() {
         state
             .pending_incoming
             .lock()
@@ -915,87 +749,59 @@ async fn confirm_incoming_transfer(
     rx.await.unwrap_or(false)
 }
 
-async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, raw_payload: String) {
-    let msg = match serde_json::from_str::<SignalMessage>(&raw_payload) {
-        Ok(msg) => msg,
-        Err(e) => {
-            warn!("Ignoring unrecognized BLE signal payload: {e}");
-            return;
-        }
+async fn handle_inbound_signal(app: AppHandle, state: Arc<NearbyState>, mut channel: btp::Channel) {
+    let Ok(SignalMessage::TransferOffer {
+        request_id,
+        sender_device_id,
+        sender_name,
+        sender_os,
+        wifi,
+        file_name,
+        total_size,
+        is_folder,
+        x25519_pubkey,
+    }) = channel.recv().await
+    else {
+        return;
     };
-    let (request_id, result) = match msg {
-        SignalMessage::HotspotReady {
-            request_id,
-            hotspot_enc,
-        } => (request_id, Ok(hotspot_enc)),
-        SignalMessage::HotspotFailed { request_id } => {
-            (request_id, Err("Sender could not start the hotspot".into()))
-        }
-        SignalMessage::TransferDecision { .. } => return,
-        SignalMessage::TransferOffer {
-            request_id,
-            sender_device_id,
-            sender_name,
-            sender_os,
-            wifi,
-            file_name,
-            total_size,
-            is_folder,
-            x25519_pubkey,
-        } => {
-            if !*state.running.lock().unwrap() {
-                return;
-            }
-            let Ok(permit) = state.transfer_lock.try_lock() else {
-                decline(
-                    &app,
-                    &request_id,
-                    Some("Another Nearby transfer is in progress"),
-                )
-                .await;
-                return;
-            };
-            let request = IncomingTransferRequest {
-                request_id: &request_id,
-                sender_device_id: &sender_device_id,
-                sender_name: &sender_name,
-                sender_os: &sender_os,
-                file_name: &file_name,
-                total_size,
-                is_folder,
-            };
-            let transfer = Transfer {
-                app: &app,
-                request,
-                direction: Direction::Receive {
-                    sender_wifi: wifi,
-                    public_key: &x25519_pubkey,
-                },
-            };
-            transfer.run(&state).await;
-            drop(permit);
-            return;
-        }
-    };
-    // Follow-up signals belong to the current transfer and must bypass the transfer lock.
-    if let Some(tx) = state
-        .pending_hotspot_ready
-        .lock()
-        .unwrap()
-        .remove(&request_id)
-    {
-        let _ = tx.send(result);
+    if !*state.running.borrow() {
+        return;
     }
+    let Ok(_permit) = state.transfer_lock.try_lock() else {
+        decline(&channel, Some("Another Nearby transfer is in progress")).await;
+        return;
+    };
+    let request = IncomingTransferRequest {
+        request_id: &request_id,
+        sender_device_id: &sender_device_id,
+        sender_name: &sender_name,
+        sender_os: &sender_os,
+        file_name: &file_name,
+        total_size,
+        is_folder,
+    };
+    Transfer {
+        app: &app,
+        request,
+        direction: Direction::Receive {
+            sender_wifi: wifi,
+            public_key: &x25519_pubkey,
+            channel: &mut channel,
+        },
+    }
+    .run(&state)
+    .await;
 }
 
 enum Direction<'a> {
     Send {
-        peer: &'a BlePeer,
+        peer: &'a NearbyPeerDto,
         file_uri: &'a str,
     },
     Receive {
-        sender_wifi: Option<WifiRoles>,
+        sender_wifi: WifiRoles,
         public_key: &'a str,
+        channel: &'a mut btp::Channel,
     },
 }
 
@@ -1016,26 +822,34 @@ impl Transfer<'_> {
             progress,
         );
         let channel = (!matches!(status, "waiting" | "rejected")).then(|| "hotspot".to_string());
-        match self.direction {
-            Direction::Send { peer, .. } => emit_send_status(
-                self.app,
-                &peer.device_id,
-                req.request_id,
-                status,
-                progress,
-                channel,
-                message,
-            ),
-            Direction::Receive { .. } => emit_receive_status(
-                self.app,
-                req.request_id,
-                req.sender_name,
-                req.file_name,
-                status,
-                progress,
-                channel,
-                message,
-            ),
+        match &self.direction {
+            Direction::Send { peer, .. } => {
+                let _ = self.app.emit(
+                    EVENT_SEND_STATUS,
+                    NearbySendStatusEvent {
+                        device_id: peer.device_id.clone(),
+                        request_id: req.request_id.to_string(),
+                        status: status.to_string(),
+                        progress,
+                        channel,
+                        message,
+                    },
+                );
+            }
+            Direction::Receive { .. } => {
+                let _ = self.app.emit(
+                    EVENT_RECEIVE_STATUS,
+                    NearbyReceiveStatusEvent {
+                        request_id: req.request_id.to_string(),
+                        sender_name: req.sender_name.to_string(),
+                        file_name: req.file_name.to_string(),
+                        status: status.to_string(),
+                        progress,
+                        channel,
+                        message,
+                    },
+                );
+            }
         }
     }
 
@@ -1043,24 +857,30 @@ impl Transfer<'_> {
         self.status("connecting", None, Some(message.into()));
     }
 
-    async fn run(&self, state: &Arc<NearbyState>) {
+    async fn run(&mut self, state: &Arc<NearbyState>) {
         if let Err(error) = self.execute(state).await {
             self.status("error", None, Some(error));
         }
     }
 
-    async fn execute(&self, state: &Arc<NearbyState>) -> Result<(), String> {
-        let (endpoint, secrets, output_dir) = match self.direction {
+    async fn execute(&mut self, state: &Arc<NearbyState>) -> Result<(), String> {
+        let (endpoint, secrets, output_dir) = match &mut self.direction {
             Direction::Send { peer, .. } => {
+                let peer_addr = peer.ble_address.clone();
                 self.connecting("Checking Wi-Fi access…");
-                let wifi = WifiRoles::prepare(self.app).await?;
-                if !*state.running.lock().unwrap() {
+                let mut running = state.running.subscribe();
+                if !*running.borrow() {
                     return Err("Nearby discovery stopped".into());
                 }
+                let wifi = WifiRoles::prepare(self.app).await?;
                 self.status("waiting", None, None);
-                let result = self.offer(peer, wifi).await;
-                // Also release kept-alive sessions on malformed replies or setup failures.
-                disconnect_ble_best_effort(self.app, &peer.ble_address).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = running.changed() => return Err("Nearby discovery stopped".into()),
+                    result = btp::connect(self.app, &peer_addr, async |mut channel| {
+                        self.offer(&mut channel, wifi).await
+                    }) => result,
+                };
                 let Some((endpoint, secrets)) = result? else {
                     return Ok(());
                 };
@@ -1069,43 +889,52 @@ impl Transfer<'_> {
             Direction::Receive {
                 sender_wifi,
                 public_key,
+                channel,
             } => {
+                let sender_wifi = *sender_wifi;
+                let public_key = *public_key;
                 let id = self.request.request_id;
                 #[cfg(target_os = "android")]
                 self.app
                     .state::<NearbyService>()
                     .update(id, true, "waiting", None);
-                let accepted = tokio::time::timeout(
-                    INCOMING_CONFIRM_TIMEOUT,
-                    confirm_incoming_transfer(self.app, state, &self.request),
-                )
-                .await
-                .unwrap_or(false);
+                let accepted = tokio::select! {
+                    result = tokio::time::timeout(
+                        INCOMING_CONFIRM_TIMEOUT,
+                        confirm_incoming_transfer(self.app, state, &self.request),
+                    ) => result.unwrap_or(false),
+                    _ = channel.closed() => false,
+                };
                 state.pending_incoming.lock().unwrap().remove(id);
-                if !accepted || !*state.running.lock().unwrap() {
-                    decline(self.app, id, None).await;
+                if !accepted || !*state.running.borrow() {
+                    if let Direction::Receive { channel, .. } = &self.direction {
+                        decline(channel, None).await;
+                    }
                     self.status("rejected", None, None);
                     return Ok(());
                 }
                 self.connecting("Checking Wi-Fi access…");
-                let setup = self.prepare_receiver(sender_wifi, public_key).await;
-                let (decision, host, secrets, output_dir) = match setup {
-                    Ok(setup) => setup,
-                    Err(e) => {
-                        decline(
-                            self.app,
-                            id,
-                            Some("Receiver could not prepare the Wi-Fi transfer"),
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                };
+                let (decision, host, secrets, output_dir) =
+                    match self.prepare_receiver(sender_wifi, public_key).await {
+                        Ok(setup) => setup,
+                        Err(e) => {
+                            if let Direction::Receive { channel, .. } = &self.direction {
+                                decline(
+                                    channel,
+                                    Some("Receiver could not prepare the Wi-Fi transfer"),
+                                )
+                                .await;
+                            }
+                            return Err(e);
+                        }
+                    };
                 let endpoint = if let Some(host) = host {
-                    reply_signal_msg(self.app, &decision).await?;
+                    if let Direction::Receive { channel, .. } = &self.direction {
+                        channel.send(&decision).await?;
+                    }
                     host
                 } else {
-                    let enc = self.wait_for_sender(state, &decision).await?;
+                    let enc = self.wait_for_sender(decision).await?;
                     Endpoint::Join(decrypt_hotspot_credentials(&secrets.hotspot_key, &enc)?)
                 };
                 (endpoint, secrets, Some(output_dir))
@@ -1128,7 +957,7 @@ impl Transfer<'_> {
 
     async fn prepare_receiver(
         &self,
-        sender_wifi: Option<WifiRoles>,
+        sender_wifi: WifiRoles,
         public_key: &str,
     ) -> Result<(SignalMessage, Option<Endpoint>, DerivedSecrets, PathBuf), String> {
         let req = &self.request;
@@ -1144,11 +973,9 @@ impl Transfer<'_> {
             (None, None)
         };
         let decision = SignalMessage::TransferDecision {
-            request_id: req.request_id.into(),
             accepted: true,
-            receiver_os: local_os_name().into(),
+            sender_hosts: !host,
             x25519_pubkey: Some(public),
-            hotspot_host: Some(if host { "receiver" } else { "sender" }.into()),
             hotspot_enc,
             reason: None,
             setup_failed: false,
@@ -1156,29 +983,23 @@ impl Transfer<'_> {
         Ok((decision, endpoint, secrets, output_dir))
     }
 
-    async fn wait_for_sender(
-        &self,
-        state: &NearbyState,
-        decision: &SignalMessage,
-    ) -> Result<String, String> {
-        let id = self.request.request_id;
-        // Register before replying: the sender can write HotspotReady immediately.
-        let (tx, rx) = oneshot::channel();
-        state
-            .pending_hotspot_ready
-            .lock()
-            .unwrap()
-            .insert(id.into(), tx);
-        let result = async {
-            reply_signal_msg(self.app, decision).await?;
-            self.connecting("Waiting for sender's temporary hotspot…");
-            tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, rx)
-                .await
-                .map_err(|_| "Timed out waiting for sender hotspot credentials".to_string())?
-                .map_err(|_| "Hotspot request cancelled".to_string())?
+    async fn wait_for_sender(&mut self, decision: SignalMessage) -> Result<String, String> {
+        if let Direction::Receive { channel, .. } = &self.direction {
+            channel.send(&decision).await?;
         }
-        .await;
-        state.pending_hotspot_ready.lock().unwrap().remove(id);
+        self.connecting("Waiting for sender's temporary hotspot…");
+        let Direction::Receive { channel, .. } = &mut self.direction else {
+            unreachable!()
+        };
+        let signal = tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, channel.recv())
+            .await
+            .map_err(|_| "Timed out waiting for sender hotspot credentials".to_string())??;
+        let result = match signal {
+            SignalMessage::HotspotReady { hotspot_enc } => Ok(hotspot_enc),
+            SignalMessage::HotspotFailed => Err("Sender could not start the hotspot".into()),
+            _ => return Err("Expected hotspot status".into()),
+        };
+        channel.send(&SignalMessage::HotspotReceived).await?;
         result
     }
 
@@ -1191,7 +1012,7 @@ impl Transfer<'_> {
 
     async fn offer(
         &self,
-        peer: &BlePeer,
+        channel: &mut btp::Channel,
         wifi: WifiRoles,
     ) -> Result<Option<(Endpoint, DerivedSecrets)>, String> {
         let req = &self.request;
@@ -1201,41 +1022,27 @@ impl Transfer<'_> {
             sender_device_id: req.sender_device_id.into(),
             sender_name: req.sender_name.into(),
             sender_os: req.sender_os.into(),
-            wifi: Some(wifi),
+            wifi,
             file_name: req.file_name.into(),
             total_size: req.total_size,
             is_folder: req.is_folder,
             x25519_pubkey: public,
         };
-        let response = self
-            .app
-            .ble()
-            .send_signal(SendSignalRequest {
-                ble_address: peer.ble_address.clone(),
-                payload: serde_json::to_string(&offer).map_err(|e| e.to_string())?,
-                timeout_ms: Some(DECISION_TIMEOUT.as_millis() as u64),
-                keep_alive: Some(true),
-                wait_for_response: Some(true),
-            })
+        channel.send(&offer).await?;
+        let response = tokio::time::timeout(DECISION_TIMEOUT, channel.recv())
             .await
-            .map_err(|e| format!("BLE signaling failed: {e}"))?;
+            .map_err(|_| "Timed out waiting for transfer decision".to_string())??;
         let SignalMessage::TransferDecision {
-            request_id,
             accepted,
-            receiver_os,
+            sender_hosts,
             x25519_pubkey,
-            hotspot_host,
             hotspot_enc,
             reason,
             setup_failed,
-        } = serde_json::from_str(&response.payload)
-            .map_err(|e| format!("Invalid BLE response: {e}"))?
+        } = response
         else {
             return Err("Expected a transfer decision".into());
         };
-        if request_id != req.request_id {
-            return Err("BLE response belongs to a different transfer".into());
-        }
         if !accepted {
             if setup_failed {
                 return Err(reason.unwrap_or_else(|| "Receiver setup failed".into()));
@@ -1245,36 +1052,16 @@ impl Transfer<'_> {
         }
         let public = x25519_pubkey.ok_or("Missing receiver public key")?;
         let secrets = derive_session_secrets(private, &public, req.request_id)?;
-        let sender_hosts = match hotspot_host.as_deref() {
-            Some("sender") => true,
-            Some("receiver") => false,
-            None => !hotspot::receiver_hosts(
-                &receiver_os,
-                WifiRoles::legacy(),
-                req.sender_os,
-                Some(wifi),
-            )?,
-            Some(_) => return Err("Invalid hotspot role".into()),
-        };
         let endpoint = if sender_hosts {
-            let started = self.start_host(&secrets).await;
-            let (endpoint, hotspot_enc) = match started {
+            let (endpoint, hotspot_enc) = match self.start_host(&secrets).await {
                 Ok(started) => started,
                 Err(e) => {
-                    let _ = self
-                        .follow_up(peer, SignalMessage::HotspotFailed { request_id })
-                        .await;
+                    let _ = self.follow_up(channel, SignalMessage::HotspotFailed).await;
                     return Err(e);
                 }
             };
-            self.follow_up(
-                peer,
-                SignalMessage::HotspotReady {
-                    request_id,
-                    hotspot_enc,
-                },
-            )
-            .await?;
+            self.follow_up(channel, SignalMessage::HotspotReady { hotspot_enc })
+                .await?;
             endpoint
         } else {
             let enc = hotspot_enc.ok_or("Missing receiver hotspot credentials")?;
@@ -1283,19 +1070,16 @@ impl Transfer<'_> {
         Ok(Some((endpoint, secrets)))
     }
 
-    async fn follow_up(&self, peer: &BlePeer, message: SignalMessage) -> Result<(), String> {
-        self.app
-            .ble()
-            .send_signal(SendSignalRequest {
-                ble_address: peer.ble_address.clone(),
-                payload: serde_json::to_string(&message).map_err(|e| e.to_string())?,
-                timeout_ms: None,
-                keep_alive: Some(false),
-                wait_for_response: Some(false),
-            })
-            .await
-            .map_err(|e| format!("Failed to deliver hotspot status over BLE: {e}"))?;
-        Ok(())
+    async fn follow_up(
+        &self,
+        channel: &mut btp::Channel,
+        message: SignalMessage,
+    ) -> Result<(), String> {
+        channel.send(&message).await?;
+        match tokio::time::timeout(Duration::from_secs(15), channel.recv()).await {
+            Ok(Ok(SignalMessage::HotspotReceived)) => Ok(()),
+            _ => Err("Peer did not acknowledge hotspot status".into()),
+        }
     }
 
     async fn transfer_file(
@@ -1310,11 +1094,11 @@ impl Transfer<'_> {
         self.status("transferring", Some(0), None);
         let (tx, mut rx) = mpsc::channel(32);
         let operation = async {
-            match self.direction {
+            match &self.direction {
                 Direction::Receive { .. } => flying::receive::run_receiver(
                     Box::new(stream),
                     password,
-                    output_dir.ok_or("Missing download directory")?,
+                    output_dir.unwrap(),
                     Some(tx),
                 )
                 .await
@@ -1362,83 +1146,16 @@ impl Transfer<'_> {
     }
 }
 
-async fn reply_signal_msg(app: &AppHandle, msg: &SignalMessage) -> Result<(), String> {
-    let payload =
-        serde_json::to_string(msg).map_err(|e| format!("Failed to serialize BLE response: {e}"))?;
-    app.ble()
-        .reply_signal(ReplySignalRequest { payload })
-        .await
-        .map_err(|e| format!("Failed to reply over BLE: {e}"))
-}
-
-async fn decline(app: &AppHandle, request_id: &str, setup_error: Option<&str>) {
+async fn decline(channel: &btp::Channel, setup_error: Option<&str>) {
     let decision = SignalMessage::TransferDecision {
-        request_id: request_id.to_string(),
         accepted: false,
-        receiver_os: local_os_name().to_string(),
+        sender_hosts: false,
         x25519_pubkey: None,
-        hotspot_host: None,
         hotspot_enc: None,
         reason: Some(setup_error.unwrap_or("Declined by receiver").to_string()),
         setup_failed: setup_error.is_some(),
     };
-    let _ = reply_signal_msg(app, &decision).await;
-}
-
-async fn disconnect_ble_best_effort(app: &AppHandle, ble_address: &str) {
-    let _ = app
-        .ble()
-        .disconnect_peer(DisconnectPeerRequest {
-            ble_address: ble_address.to_string(),
-        })
-        .await;
-}
-
-fn emit_send_status(
-    app: &AppHandle,
-    device_id: &str,
-    request_id: &str,
-    status: &str,
-    progress: Option<u8>,
-    channel: Option<String>,
-    message: Option<String>,
-) {
-    let _ = app.emit(
-        EVENT_SEND_STATUS,
-        NearbySendStatusEvent {
-            device_id: device_id.to_string(),
-            request_id: request_id.to_string(),
-            status: status.to_string(),
-            progress,
-            channel,
-            message,
-        },
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_receive_status(
-    app: &AppHandle,
-    request_id: &str,
-    sender_name: &str,
-    file_name: &str,
-    status: &str,
-    progress: Option<u8>,
-    channel: Option<String>,
-    message: Option<String>,
-) {
-    let _ = app.emit(
-        EVENT_RECEIVE_STATUS,
-        NearbyReceiveStatusEvent {
-            request_id: request_id.to_string(),
-            sender_name: sender_name.to_string(),
-            file_name: file_name.to_string(),
-            status: status.to_string(),
-            progress,
-            channel,
-            message,
-        },
-    );
+    let _ = channel.send(&decision).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,10 +1185,9 @@ async fn inspect_outbound_item(
 
 #[cfg(not(target_os = "android"))]
 async fn inspect_outbound_item(
-    app: &AppHandle,
+    _app: &AppHandle,
     file_uri: &str,
 ) -> Result<(String, u64, bool), String> {
-    let _ = app;
     let path = PathBuf::from(file_uri);
     let meta = tokio::fs::metadata(&path)
         .await
@@ -1551,63 +1267,52 @@ fn derive_session_secrets(
     request_id: &str,
 ) -> Result<DerivedSecrets, String> {
     let peer_bytes = BASE64
-        .decode(peer_pub_b64.trim())
+        .decode(peer_pub_b64)
         .map_err(|e| format!("Invalid peer public key base64: {e}"))?;
     let peer_pub = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_bytes);
 
-    let derived = agreement::agree_ephemeral(priv_key, &peer_pub, |shared_secret| {
-        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, request_id.as_bytes());
-        let prk = salt.extract(shared_secret);
+    agreement::agree_ephemeral(priv_key, &peer_pub, |shared_secret| {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, request_id.as_bytes()).extract(shared_secret);
 
         let mut otp_bytes = [0u8; 32];
-        let otp_ok = prk
-            .expand(&[b"flying-nearby-otp-v1"], KeyLen(32))
-            .and_then(|okm| okm.fill(&mut otp_bytes))
-            .is_ok();
+        prk.expand(&[b"flying-nearby-otp-v1"], KeyLen(32))
+            .unwrap()
+            .fill(&mut otp_bytes)
+            .unwrap();
 
         let mut hotspot_key = [0u8; 32];
-        let hs_ok = prk
-            .expand(&[b"flying-nearby-hotspot-v1"], KeyLen(32))
-            .and_then(|okm| okm.fill(&mut hotspot_key))
-            .is_ok();
+        prk.expand(&[b"flying-nearby-hotspot-v1"], KeyLen(32))
+            .unwrap()
+            .fill(&mut hotspot_key)
+            .unwrap();
 
-        if !otp_ok || !hs_ok {
-            return None;
-        }
-
-        let mut hex = String::with_capacity(64);
-        for b in otp_bytes {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        Some(DerivedSecrets {
-            one_time_password: hex,
+        let one_time_password = otp_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        DerivedSecrets {
+            one_time_password,
             hotspot_key,
-        })
+        }
     })
-    .map_err(|_| "X25519 key agreement failed".to_string())?;
-
-    derived.ok_or_else(|| "HKDF key expansion failed".to_string())
+    .map_err(|_| "X25519 key agreement failed".to_string())
 }
 
 fn encrypt_hotspot_credentials(
     key_bytes: &[u8; 32],
     creds: &HotspotCredentials,
 ) -> Result<String, String> {
-    let plaintext = serde_json::to_vec(creds)
-        .map_err(|e| format!("Failed to serialize hotspot credentials: {e}"))?;
-    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
-        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
-    let key = LessSafeKey::new(unbound);
+    let mut in_out = serde_json::to_vec(creds).map_err(|e| e.to_string())?;
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key_bytes).unwrap());
 
     let rng = ring_rand::SystemRandom::new();
     let mut nonce_bytes = [0u8; NONCE_LEN];
     ring_rand::SecureRandom::fill(&rng, &mut nonce_bytes)
         .map_err(|_| "Failed to generate AES-GCM nonce".to_string())?;
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
 
-    let mut in_out = plaintext;
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
-        .map_err(|_| "Failed to encrypt hotspot credentials".to_string())?;
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::empty(),
+        &mut in_out,
+    )
+    .map_err(|_| "Failed to encrypt hotspot credentials".to_string())?;
 
     let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
     combined.extend_from_slice(&nonce_bytes);
@@ -1620,47 +1325,24 @@ fn decrypt_hotspot_credentials(
     encoded: &str,
 ) -> Result<HotspotCredentials, String> {
     let combined = BASE64
-        .decode(encoded.trim())
+        .decode(encoded)
         .map_err(|e| format!("Invalid encrypted hotspot base64: {e}"))?;
-    if combined.len() <= NONCE_LEN + aead::AES_256_GCM.tag_len() {
-        return Err("Encrypted hotspot payload is too short".to_string());
-    }
-    let (nonce_slice, cipher_slice) = combined.split_at(NONCE_LEN);
-    let nonce_arr: [u8; NONCE_LEN] = nonce_slice
-        .try_into()
-        .map_err(|_| "Invalid nonce length".to_string())?;
+    let (nonce, cipher) = combined
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or("Encrypted hotspot payload is too short")?;
 
-    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
-        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
-    let key = LessSafeKey::new(unbound);
-
-    let mut buf = cipher_slice.to_vec();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key_bytes).unwrap());
+    let mut buf = cipher.to_vec();
     let plaintext = key
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce_arr),
-            Aad::empty(),
-            &mut buf,
-        )
-        .map_err(|_| "Failed to decrypt hotspot credentials (key mismatch)".to_string())?;
+        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::empty(), &mut buf)
+        .map_err(|_| "Failed to decrypt hotspot credentials".to_string())?;
 
-    serde_json::from_slice::<HotspotCredentials>(plaintext)
-        .map_err(|e| format!("Invalid decrypted hotspot JSON: {e}"))
+    serde_json::from_slice(plaintext).map_err(|e| format!("Invalid decrypted hotspot JSON: {e}"))
 }
 
 // ---------------------------------------------------------------------------
 // Persistent settings & platform metadata
 // ---------------------------------------------------------------------------
-
-fn local_device_kind() -> DeviceKind {
-    #[cfg(target_os = "android")]
-    {
-        DeviceKind::Mobile
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        DeviceKind::Desktop
-    }
-}
 
 fn local_os_name() -> &'static str {
     std::env::consts::OS
@@ -1683,16 +1365,7 @@ fn default_device_name() -> String {
 }
 
 fn generate_random_device_id() -> String {
-    let rng = ring_rand::SystemRandom::new();
-    let mut bytes = [0u8; 4];
-    if ring_rand::SecureRandom::fill(&rng, &mut bytes).is_err() {
-        let fallback = Uuid::new_v4();
-        bytes.copy_from_slice(&fallback.as_bytes()[0..4]);
-    }
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3]
-    )
+    Uuid::new_v4().simple().to_string()[..8].to_owned()
 }
 
 fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
@@ -1704,29 +1377,23 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
         };
     };
 
-    let device_id = match store
+    let device_id = store
         .get(KEY_DEVICE_ID)
         .and_then(|v| v.as_str().map(str::to_string))
-    {
-        Some(id) if id.len() == 8 => id,
-        _ => {
+        .unwrap_or_else(|| {
             let fresh = generate_random_device_id();
             store.set(KEY_DEVICE_ID, serde_json::json!(fresh));
             fresh
-        }
-    };
+        });
 
-    let device_name = match store
+    let device_name = store
         .get(KEY_DEVICE_NAME)
         .and_then(|v| v.as_str().map(str::to_string))
-    {
-        Some(name) if !name.trim().is_empty() => name,
-        _ => {
+        .unwrap_or_else(|| {
             let fresh = default_device_name();
             store.set(KEY_DEVICE_NAME, serde_json::json!(fresh));
             fresh
-        }
-    };
+        });
 
     let enabled = store
         .get(KEY_NEARBY_ENABLED)
@@ -1743,17 +1410,9 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
     }
 }
 
-fn save_string_setting(app: &AppHandle, key: &str, value: &str) {
+fn save_setting(app: &AppHandle, key: &str, value: impl Into<serde_json::Value>) {
     if let Ok(store) = app.store(SETTINGS_STORE_FILE) {
-        store.set(key, serde_json::json!(value));
-        let _ = store.save();
-        store.close_resource();
-    }
-}
-
-fn save_bool_setting(app: &AppHandle, key: &str, value: bool) {
-    if let Ok(store) = app.store(SETTINGS_STORE_FILE) {
-        store.set(key, serde_json::json!(value));
+        store.set(key, value.into());
         let _ = store.save();
         store.close_resource();
     }
@@ -1800,13 +1459,6 @@ mod tests {
             request.message(),
             "Laptop (linux) wants to send file:\n\nphoto.jpg (4.0 KB)"
         );
-        assert_eq!(
-            serde_json::to_value(&request).unwrap(),
-            serde_json::json!({
-                "requestId": "req-1", "senderDeviceId": "11223344", "senderName": "Laptop",
-                "senderOs": "linux", "fileName": "photo.jpg", "totalSize": 4096, "isFolder": false
-            })
-        );
         let folder = IncomingTransferRequest {
             sender_os: "",
             file_name: "Photos",
@@ -1837,7 +1489,6 @@ mod tests {
         };
         let enc = encrypt_hotspot_credentials(&alice.hotspot_key, &creds).unwrap();
         let ready = SignalMessage::HotspotReady {
-            request_id: req_id.into(),
             hotspot_enc: enc.clone(),
         };
         let json = serde_json::to_string(&ready).unwrap();
@@ -1849,67 +1500,25 @@ mod tests {
     }
 
     #[test]
-    fn signal_message_json_roundtrip() {
-        let offer = SignalMessage::TransferOffer {
-            request_id: "abc".into(),
-            sender_device_id: "11223344".into(),
-            sender_name: "Laptop".into(),
-            sender_os: "linux".into(),
-            wifi: None,
-            file_name: "photo.jpg".into(),
-            total_size: 4096,
-            is_folder: false,
-            x25519_pubkey: "AAAA".into(),
-        };
-        let json = serde_json::to_string(&offer).unwrap();
-        assert!(json.contains("\"type\":\"TransferOffer\""));
-        assert!(!json.contains("lanIp"));
-        let decoded: SignalMessage = serde_json::from_str(&json).unwrap();
-        match decoded {
-            SignalMessage::TransferOffer { file_name, .. } => assert_eq!(file_name, "photo.jpg"),
-            _ => panic!("Wrong variant"),
-        }
-    }
-
-    #[test]
-    fn legacy_decline_is_distinct_from_setup_failure() {
-        let mut decision = serde_json::json!({
-            "type": "TransferDecision", "requestId": "abc", "accepted": false, "receiverOs": "linux"
-        });
-        for expected in [false, true] {
-            if expected {
-                decision["setupFailed"] = true.into();
-            }
-            let msg = serde_json::from_value::<SignalMessage>(decision.clone()).unwrap();
-            assert!(
-                matches!(msg, SignalMessage::TransferDecision { setup_failed, .. } if setup_failed == expected)
-            );
-            assert_eq!(serde_json::to_value(msg).unwrap(), decision);
-        }
-    }
-
-    #[test]
     fn peer_dedup_merges_placeholder_and_rpa_rotation() {
         let mut map = HashMap::new();
 
-        // Packet 1: same BLE address without ManufacturerData -> fallback ID + placeholder name
         upsert_tracked_peer(
             &mut map,
-            BlePeer {
+            NearbyPeerDto {
                 device_id: "aaaa1111".into(),
                 name: "Flying-aaaa".into(),
-                device_kind: DeviceKind::Unknown,
+                kind: DeviceKind::Unknown,
                 ble_address: "AA:BB:CC:DD:EE:01".into(),
                 rssi: -60,
             },
         );
-        // Packet 2: same BLE address with ManufacturerData + real name
         upsert_tracked_peer(
             &mut map,
-            BlePeer {
+            NearbyPeerDto {
                 device_id: "deadbeef".into(),
                 name: "DESKTOP-TEST".into(),
-                device_kind: DeviceKind::Desktop,
+                kind: DeviceKind::Desktop,
                 ble_address: "AA:BB:CC:DD:EE:01".into(),
                 rssi: -55,
             },
@@ -1917,26 +1526,25 @@ mod tests {
         assert_eq!(map.len(), 1);
         let p = &map["deadbeef"].peer;
         assert_eq!(p.name, "DESKTOP-TEST");
-        assert_eq!(p.device_kind, DeviceKind::Desktop);
+        assert_eq!(p.kind, DeviceKind::Desktop);
 
-        // Windows RPA rotation: Unknown kind with same real hostname at a new BLE address
         let mut win_map = HashMap::new();
         upsert_tracked_peer(
             &mut win_map,
-            BlePeer {
+            NearbyPeerDto {
                 device_id: "11111111".into(),
                 name: "DESKTOP-WIN".into(),
-                device_kind: DeviceKind::Unknown,
+                kind: DeviceKind::Unknown,
                 ble_address: "10:20:30:40:50:01".into(),
                 rssi: -65,
             },
         );
         upsert_tracked_peer(
             &mut win_map,
-            BlePeer {
+            NearbyPeerDto {
                 device_id: "22222222".into(),
                 name: "DESKTOP-WIN".into(),
-                device_kind: DeviceKind::Unknown,
+                kind: DeviceKind::Unknown,
                 ble_address: "10:20:30:40:50:02".into(),
                 rssi: -58,
             },

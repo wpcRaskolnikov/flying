@@ -4,459 +4,407 @@ import android.Manifest
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
-import android.content.*
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import app.tauri.annotation.*
+import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import org.simpleble.android.*
 import java.util.concurrent.ConcurrentHashMap
 
-private const val REPLY_HEADER = 9
+private class Disconnected : Exception("BLE connection closed")
+private class NoAdapter : Exception("No BLE adapter")
 
-private class Disconnected : Exception("BLE peripheral disconnected")
+private fun JSObject.bytes(key: String) =
+    getJSONArray(key).let { ByteArray(it.length()) { i -> it.getInt(i).toByte() } }
 
-@InvokeArg
-class BleArgs {
-    var epoch: Long = 0
-    var session: Long = 0
-    var id: Long = 0
-    var filter: ScanFilter = ScanFilter()
-    lateinit var peer: String
-    lateinit var options: GattOptions
-    lateinit var chunks: Array<ByteArray>
-    lateinit var data: ByteArray
-}
+private fun ByteArray.toU8List() = map { it.toInt() and 0xff }
 
-@InvokeArg
-class ScanFilter {
-    var serviceUuids: Array<String> = emptyArray()
-    var minRssi: Int? = null
-    var allowDuplicates: Boolean = false
-}
+private class ScanSession(val id: Long, val adapter: Adapter, val scope: CoroutineScope)
 
-@InvokeArg
-class GattOptions {
-    lateinit var serviceUuid: String
-    lateinit var requestCharUuid: String
-    lateinit var responseCharUuid: String
-    var manufacturerData: ManufacturerData? = null
-    var localName: String? = null // SimpleDroidBLE uses the system name; never rename the adapter.
-}
+private class ConnectionSession(
+    val peer: Peripheral,
+    val service: BluetoothUUID,
+    val request: BluetoothUUID,
+    val response: BluetoothUUID,
+    val scope: CoroutineScope
+)
 
-@InvokeArg
-class ManufacturerData {
-    var companyId: Int = -1
-    lateinit var data: ByteArray
-}
-
-private class Connection(val peer: Peripheral, options: GattOptions) {
-    val service = BluetoothUUID(options.serviceUuid)
-    val request = BluetoothUUID(options.requestCharUuid)
-    val response = BluetoothUUID(options.responseCharUuid)
-    val jobs = mutableListOf<Job>()
-
-    fun verifyCharacteristics() {
-        val chars = peer.services()
-            .firstOrNull { it.uuid.value.equals(service.value, ignoreCase = true) }
-            ?.characteristics.orEmpty()
-        if (chars.none { it.uuid.value.equals(request.value, true) && it.canWriteRequest } ||
-            chars.none { it.uuid.value.equals(response.value, true) && it.canRead && it.canNotify }
-        ) {
-            throw UnsupportedOperationException("Requested GATT write/read+notify characteristics unavailable")
-        }
-    }
-}
-
-private class Server(
+private class ServerSession(
+    val id: Long,
     private val local: LocalPeripheral,
-    val epoch: Long,
-    private val listeners: CoroutineScope,
+    private val scope: CoroutineScope,
     private val emit: (String, Any) -> Unit
 ) {
     private var request: LocalCharacteristic? = null
-    private var responseChar: LocalCharacteristic? = null
-    private val pending = Channel<Pair<String, Map<String, Any>>>(128)
-    private val clients = mutableSetOf<String>()
-    private var response = byteArrayOf()
-    private var session = 0L
-    private var blocked = false
-    private var closed = false
+    private var response: LocalCharacteristic? = null
+    private var client: String? = null
 
-    // Called under the server lock. Dropping a client event would desynchronize Rust's session.
-    private fun enqueue(name: String, fields: Map<String, Any>) {
-        if (pending.trySend(name to fields).isSuccess) return
-        closed = true
-        pending.cancel()
-        listeners.launch {
-            emit("failed", mapOf("epoch" to epoch, "reason" to "BLE server event queue overflow"))
-        }
-    }
-
+    // Emit under the lock so a write never overtakes the clientConnected that admitted it.
     @Synchronized
     private fun onClient(address: String, connected: Boolean) {
-        if (closed) return
-        if (connected) {
-            if (clients.add(address) && clients.size > 1 && !blocked) {
-                blocked = true
-                session++
-                response = byteArrayOf()
-            }
-            enqueue("clientConnected", mapOf("address" to address))
-        } else {
-            clients.remove(address)
-            if (clients.isEmpty()) blocked = false
-            session++
-            response = byteArrayOf()
-            enqueue("clientDisconnected", mapOf("address" to address))
+        if (connected && client == null) {
+            client = address
+            emit("clientConnected", id)
+        } else if (connected && client != address) {
+            // Writes have no source address. End this server rather than mix clients.
+            client = null
+            emit("peripheralStopped", id)
+        } else if (!connected && client == address) {
+            client = null
+            emit("clientDisconnected", id)
         }
     }
 
     @Synchronized
-    private fun onWrite(chunk: ByteArray) {
-        if (!closed && !blocked) enqueue("inbound", mapOf("chunk" to chunk))
+    private fun onWrite(data: ByteArray) {
+        if (client != null) emit("written", mapOf("id" to id, "data" to data.toU8List()))
     }
 
     @Synchronized
-    private fun onRead(): ByteArray {
-        if (closed || blocked) return byteArrayOf()
-        if (response.isNotEmpty()) enqueue("responseRead", mapOf("data" to response))
-        return if (closed) byteArrayOf() else response
+    private fun onSubscribed() {
+        if (client != null) emit("subscribed", id)
     }
 
-    @Synchronized
-    private fun hasClients() = clients.isNotEmpty()
-
-    suspend fun start(options: GattOptions) {
-        val uuid = BluetoothUUID(options.serviceUuid)
+    suspend fun start(args: JSObject) {
+        val uuid = BluetoothUUID(args.getString("serviceUuid"))
         local.addAdvertisedService(uuid)
-        options.manufacturerData?.let { local.setAdvertisedManufacturerData(it.companyId, it.data) }
+        if (!args.isNull("companyId") && !args.isNull("manufacturerData")) {
+            local.setAdvertisedManufacturerData(args.getInt("companyId"), args.bytes("manufacturerData"))
+        }
         val service = local.addService(uuid)
         request = service.addCharacteristic(
-            BluetoothUUID(options.requestCharUuid), LocalCharacteristicCapability.WriteRequest
+            BluetoothUUID(args.getString("requestCharUuid")),
+            LocalCharacteristicCapability.WriteRequest
         )
-        responseChar = service.addCharacteristic(
-            BluetoothUUID(options.responseCharUuid),
-            LocalCharacteristicCapability.Read, LocalCharacteristicCapability.Notify
+        response = service.addCharacteristic(
+            BluetoothUUID(args.getString("responseCharUuid")),
+            LocalCharacteristicCapability.Indicate
         )
-        // Keep Jackson/JNI off the GATT Binder thread while preserving FIFO event ordering.
-        listeners.launch { for ((name, fields) in pending) emit(name, fields + ("epoch" to epoch)) }
         request!!.setWriteHandler(::onWrite)
-        responseChar!!.setReadHandler(::onRead)
-        listeners.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            response!!.onSubscribed.collect { onSubscribed() }
+        }
+        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             local.onClientConnected.collect { onClient(it.value, true) }
         }
-        listeners.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             local.onClientDisconnected.collect { onClient(it.value, false) }
         }
         local.start()
-        listeners.launch {
-            while (isActive) {
-                delay(5_000)
-                check(local.isStarted && (hasClients() || local.isAdvertising)) {
-                    "BLE peripheral stopped advertising"
-                }
-            }
-        }
     }
 
-    fun stage(expectedSession: Long, data: ByteArray) {
-        val char = synchronized(this) {
-            if (closed || blocked || session != expectedSession) throw Disconnected()
-            response = data
-            responseChar
-        } ?: throw Disconnected()
-        char.value = data.copyOf(REPLY_HEADER)
+    @Synchronized
+    fun indicate(data: ByteArray) {
+        if (client == null) throw Disconnected()
+        response!!.value = data
     }
 
     suspend fun stop() {
-        synchronized(this) {
-            closed = true
-            clients.clear()
-            response = byteArrayOf()
-        }
-        pending.cancel()
-        listeners.cancel()
+        scope.cancel()
         try {
             local.stop()
         } finally {
             request?.setWriteHandler(null)
-            responseChar?.setReadHandler(null)
         }
     }
 }
 
 @TauriPlugin(
     permissions = [
-        Permission(strings = [Manifest.permission.BLUETOOTH_SCAN], alias = "scan"),
-        Permission(strings = [Manifest.permission.BLUETOOTH_CONNECT], alias = "connect"),
-        Permission(strings = [Manifest.permission.BLUETOOTH_ADVERTISE], alias = "advertise")
+        Permission(
+            alias = "bluetooth",
+            strings = [
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            ]
+        )
     ]
 )
 class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val context = activity.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val connections = ConcurrentHashMap<Long, Connection>()
-    private val activeIo = ConcurrentHashMap<Long, Job>()
+    private val connections = ConcurrentHashMap<Long, ConnectionSession>()
 
-    @Volatile private var scanner: Adapter? = null
-    @Volatile private var scan: CoroutineScope? = null
-    @Volatile private var server: Server? = null
+    @Volatile private var lastAdapter: Adapter? = null
+    @Volatile private var scan: ScanSession? = null
+    @Volatile private var server: ServerSession? = null
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) emit("adapter", state())
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON
+            ) {
+                scope.launch { resetAll(notify = true) }
+            }
         }
     }
 
     init {
         ContextCompat.registerReceiver(
-            context, receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            context,
+            receiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_EXPORTED
         )
     }
 
     private fun emit(name: String, value: Any) = triggerObject("ble", mapOf(name to value))
 
-    private fun listeners(epoch: Long): CoroutineScope {
-        val errors = CoroutineExceptionHandler { _, error ->
-            emit("failed", mapOf("epoch" to epoch, "reason" to error.toString()))
-        }
-        return CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job) + errors)
-    }
+    private fun childScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
 
-    private fun command(invoke: Invoke, id: Long? = null, block: suspend () -> Any) {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val job = coroutineContext.job
-            if (id != null) activeIo[id] = job
-            val result = runCatching {
-                yield()
-                block()
-            }
-            if (id != null) activeIo.remove(id, job)
-            result.fold({ if (it == Unit) invoke.resolve() else invoke.resolveObject(it) }) {
-                when (it) {
-                    is Disconnected -> invoke.reject(it.message, "DISCONNECTED")
-                    is UnsupportedOperationException -> invoke.reject(it.message, "UNSUPPORTED")
-                    else -> invoke.reject(it.message ?: it.toString())
+    private fun launchCommand(
+        invoke: Invoke,
+        jobScope: CoroutineScope = scope,
+        block: suspend () -> Any
+    ) {
+        jobScope.launch {
+            runCatching { block() }.fold(
+                { if (it == Unit) invoke.resolve() else invoke.resolveObject(it) },
+                {
+                    when (it) {
+                        is NoAdapter -> invoke.reject(it.message, "NO_ADAPTER")
+                        is Disconnected, is CancellationException -> invoke.reject(it.message, "DISCONNECTED")
+                        is UnsupportedOperationException -> invoke.reject(it.message, "UNSUPPORTED")
+                        else -> invoke.reject(it.message ?: it.toString(), "PLATFORM")
+                    }
                 }
-            }
+            )
         }
     }
 
     private val adapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
 
-    private fun state(): String {
-        val device = adapter ?: return "unavailable"
-        if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            return "unauthorized"
-        }
-        return when (device.state) {
-            BluetoothAdapter.STATE_ON -> "poweredOn"
-            BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> "poweredOff"
-            else -> "unknown"
-        }
-    }
-
-    private fun nativeAdapter(): Adapter = Adapter.getAdapters().firstOrNull()
-        ?: throw UnsupportedOperationException("No BLE adapter")
+    private fun nativeAdapter(): Adapter = Adapter.getAdapters().firstOrNull() ?: throw NoAdapter()
 
     @Command
-    fun adapterState(invoke: Invoke) = command(invoke) { state() }
-
-    @Command
-    fun capabilities(invoke: Invoke) = command(invoke) {
-        val device = adapter
-        val ble = device != null && context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
-        mapOf(
-            "hasAdapter" to (device != null),
-            "canScan" to ble,
-            "canAdvertise" to if (device == null || !ble) false else if (state() != "poweredOn") null else device.isMultipleAdvertisementSupported,
-            "canGattClient" to ble,
-            "canGattServer" to if (!ble) false else if (server != null) true else null
-        )
+    fun isEnabled(invoke: Invoke) {
+        val enabled = context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED && adapter?.state == BluetoothAdapter.STATE_ON
+        invoke.resolveObject(enabled)
     }
 
     @Command
-    fun startScan(invoke: Invoke) = command(invoke) {
-        val args = invoke.parseArgs(BleArgs::class.java)
-        val scanner = nativeAdapter().also { this.scanner = it }
-        val session = listeners(args.epoch).also { scan = it }
-        try {
-            for (flow in listOf(scanner.onScanFound, scanner.onScanUpdated)) {
-                session.launch(start = CoroutineStart.UNDISPATCHED) {
-                    flow.collect { peer -> if (scan === session) discovered(args.epoch, args.filter, peer) }
+    fun startScan(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.getLong("id")
+        val array = args.optJSONArray("serviceUuids")
+        val services = List(array?.length() ?: 0) { array!!.getString(it) }
+        if (scan != null) {
+            invoke.reject("BLE scan already active", "BUSY")
+            return
+        }
+        launchCommand(invoke) {
+            val scanner = nativeAdapter().also { lastAdapter = it }
+            val session = ScanSession(id, scanner, childScope())
+            scan = session
+            try {
+                for (flow in listOf(scanner.onScanFound, scanner.onScanUpdated)) {
+                    session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        flow.collect { peer -> if (scan === session) discovered(id, services, peer) }
+                    }
                 }
+                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    scanner.onScanStop.first()
+                    if (scan === session) {
+                        scan = null
+                        session.scope.cancel()
+                        emit("scanStopped", id)
+                    }
+                }
+                scanner.scanStart()
+            } catch (error: Throwable) {
+                releaseScan(id, notify = false)
+                throw error
             }
-            session.launch(start = CoroutineStart.UNDISPATCHED) {
-                scanner.onScanStop.first()
-                if (scan === session) emit("failed", mapOf("epoch" to args.epoch, "reason" to "BLE scan stopped unexpectedly"))
-            }
-            scanner.scanStart()
-        } catch (error: Throwable) {
-            runCatching { releaseScan() }
-            throw error
         }
     }
 
-    private fun discovered(epoch: Long, filter: ScanFilter, peer: Peripheral) {
+    private fun discovered(id: Long, serviceUuids: List<String>, peer: Peripheral) {
         val address = peer.address.value.ifBlank { return }
-        val rssi = peer.rssi
-        if (filter.minRssi != null && rssi < filter.minRssi!!) return
         val services = peer.services().map { it.uuid.value }
-        if (filter.serviceUuids.isNotEmpty() &&
-            services.none { s -> filter.serviceUuids.any { it.equals(s, ignoreCase = true) } }
+        if (serviceUuids.isNotEmpty() &&
+            services.none { s -> serviceUuids.any { it.equals(s, ignoreCase = true) } }
         ) return
         emit(
             "discovered",
             mapOf(
-                "epoch" to epoch,
+                "id" to id,
                 "result" to mapOf(
-                    "peripheralId" to address,
+                    "address" to address,
                     "name" to peer.identifier.ifBlank { null },
-                    "rssi" to rssi,
+                    "rssi" to peer.rssi,
                     "serviceUuids" to services,
-                    "manufacturerData" to peer.manufacturerData()
+                    "manufacturerData" to peer.manufacturerData().mapValues { it.value.toU8List() }
                 )
             )
         )
     }
 
-    private fun releaseScan() {
+    private fun releaseScan(id: Long?, notify: Boolean) {
         val session = scan ?: return
+        if (id != null && session.id != id) return
         scan = null
-        session.cancel()
-        scanner?.scanStop()
+        session.scope.cancel()
+        runCatching { session.adapter.scanStop() }
+        if (notify) emit("scanStopped", session.id)
     }
 
     @Command
-    fun stopScan(invoke: Invoke) = command(invoke) { releaseScan() }
+    fun stopScan(invoke: Invoke) {
+        val id = invoke.getArgs().getLong("id")
+        launchCommand(invoke) { releaseScan(id, notify = false) }
+    }
 
     @Command
-    fun startPeripheral(invoke: Invoke) = command(invoke) {
-        val args = invoke.parseArgs(BleArgs::class.java)
-        val session = Server(nativeAdapter().createLocalPeripheral(context), args.epoch, listeners(args.epoch), ::emit)
-        server = session
-        try {
-            session.start(args.options)
-        } catch (error: Throwable) {
-            runCatching { releaseServer() }
-            throw error
+    fun startPeripheral(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.getLong("id")
+        if (server != null) {
+            invoke.reject("BLE peripheral already active", "BUSY")
+            return
+        }
+        launchCommand(invoke) {
+            val session = ServerSession(
+                id,
+                nativeAdapter().createLocalPeripheral(context),
+                childScope(),
+                ::emit
+            )
+            server = session
+            try {
+                session.start(args)
+            } catch (error: Throwable) {
+                releaseServer(id, notify = false)
+                throw error
+            }
         }
     }
 
-    private suspend fun releaseServer() {
+    private suspend fun releaseServer(id: Long?, notify: Boolean) {
         val session = server ?: return
+        if (id != null && session.id != id) return
         server = null
-        withContext(NonCancellable) { session.stop() }
+        if (notify) emit("peripheralStopped", session.id)
+        withContext(NonCancellable) { runCatching { session.stop() } }
     }
 
     @Command
-    fun stopPeripheral(invoke: Invoke) = command(invoke) { releaseServer() }
+    fun stopPeripheral(invoke: Invoke) {
+        val id = invoke.getArgs().getLong("id")
+        launchCommand(invoke) { releaseServer(id, notify = false) }
+    }
 
     @Command
-    fun stage(invoke: Invoke) = command(invoke) {
-        val args = invoke.parseArgs(BleArgs::class.java)
-        val session = server?.takeIf { it.epoch == args.epoch } ?: throw Disconnected()
-        session.stage(args.session, args.data)
+    fun indicate(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.getLong("id")
+        val data = args.bytes("data")
+        launchCommand(invoke) {
+            val session = server?.takeIf { it.id == id } ?: throw Disconnected()
+            session.indicate(data)
+        }
     }
 
     @Command
     fun connect(invoke: Invoke) {
-        val args = invoke.parseArgs(BleArgs::class.java)
-        command(invoke, args.id) {
-            val peer = scanner?.scanGetResults()?.firstOrNull { it.address.value == args.peer }
-                ?: error("BLE peripheral not discovered: ${args.peer}")
-            val connection = Connection(peer, args.options).also { connections[args.id] = it }
-            connection.jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                peer.onDisconnected.first()
-                if (connections[args.id] === connection) {
-                    emit("disconnected", mapOf("id" to args.id, "reason" to "Remote BLE disconnect"))
-                }
-            }
-            if (!peer.isConnected) peer.connect()
-            if (!peer.isConnected) throw Disconnected()
-            connection.verifyCharacteristics()
-            connection.jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    peer.notify(connection.service, connection.response).collect { data ->
-                        if (connections[args.id] === connection) emit("notified", mapOf("id" to args.id, "data" to data))
-                    }
-                    if (isActive && connections[args.id] === connection) {
-                        Log.w("BlePlugin", "Notify stream ended for ${args.id}; using fallback reads")
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    Log.w("BlePlugin", "Notify failed for ${args.id}; using fallback reads", error)
-                }
-            }
-            peer.mtu
+        val args = invoke.getArgs()
+        val id = args.getLong("id")
+        val address = args.getString("address")
+        val peer = lastAdapter?.scanGetResults()?.firstOrNull { it.address.value == address }
+        if (peer == null) {
+            invoke.reject("BLE peripheral not found: $address", "PEER_NOT_FOUND")
+            return
         }
-    }
-
-    private fun io(invoke: Invoke, operation: suspend Connection.(BleArgs) -> Any) {
-        val args = invoke.parseArgs(BleArgs::class.java)
-        command(invoke, args.id) {
-            val connection = connections[args.id]?.takeIf { it.peer.isConnected } ?: throw Disconnected()
+        val session = ConnectionSession(
+            peer,
+            BluetoothUUID(args.getString("serviceUuid")),
+            BluetoothUUID(args.getString("requestCharUuid")),
+            BluetoothUUID(args.getString("responseCharUuid")),
+            childScope()
+        )
+        connections[id] = session
+        launchCommand(invoke, session.scope) {
             try {
-                connection.operation(args)
-            } catch (error: Exception) {
-                if (!connection.peer.isConnected) throw Disconnected() else throw error
+                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    peer.onDisconnected.first()
+                    releaseConnection(id, notify = true)
+                }
+                if (!peer.isConnected) peer.connect()
+                if (!peer.isConnected || connections[id] !== session) throw Disconnected()
+                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        peer.indicate(session.service, session.response).collect { data ->
+                            if (connections[id] === session) {
+                                emit("indicated", mapOf("id" to id, "data" to data.toU8List()))
+                            }
+                        }
+                    } finally {
+                        if (connections[id] === session) {
+                            releaseConnection(id, notify = true)
+                        }
+                    }
+                }
+                peer.mtu
+            } catch (error: Throwable) {
+                releaseConnection(id, notify = false)
+                throw error
             }
         }
     }
 
     @Command
-    fun write(invoke: Invoke) = io(invoke) { args ->
-        for (chunk in args.chunks) {
-            currentCoroutineContext().ensureActive()
-            peer.writeRequest(service, request, chunk)
+    fun write(invoke: Invoke) {
+        val args = invoke.getArgs()
+        val id = args.getLong("id")
+        val session = connections[id]
+        if (session == null || !session.peer.isConnected) {
+            invoke.reject("BLE connection closed", "DISCONNECTED")
+            return
+        }
+        val data = args.bytes("data")
+        launchCommand(invoke, session.scope) {
+            session.peer.writeRequest(session.service, session.request, data)
+        }
+    }
+
+    private suspend fun releaseConnection(id: Long, notify: Boolean) {
+        val session = connections.remove(id) ?: return
+        if (notify) emit("disconnected", id)
+        session.scope.cancel()
+        withContext(NonCancellable) {
+            if (session.peer.isConnected) runCatching { session.peer.disconnect() }
         }
     }
 
     @Command
-    fun read(invoke: Invoke) = io(invoke) { peer.read(service, response) }
-
-    @Command
-    fun cancelIo(invoke: Invoke) {
-        activeIo[invoke.parseArgs(BleArgs::class.java).id]?.cancel()
-        invoke.resolve()
+    fun disconnect(invoke: Invoke) {
+        val id = invoke.getArgs().getLong("id")
+        launchCommand(invoke) { releaseConnection(id, notify = false) }
     }
 
-    private suspend fun releaseConnection(id: Long) {
-        val connection = connections.remove(id) ?: return
-        connection.jobs.forEach { it.cancel() }
-        withContext(NonCancellable) { if (connection.peer.isConnected) connection.peer.disconnect() }
-    }
-
-    @Command
-    fun disconnect(invoke: Invoke) = command(invoke) { releaseConnection(invoke.parseArgs(BleArgs::class.java).id) }
-
-    private val cleanup = CoroutineScope(Dispatchers.IO).async(start = CoroutineStart.LAZY) {
-        runCatching { context.unregisterReceiver(receiver) }
-        scope.coroutineContext.job.cancelAndJoin()
-        runCatching { releaseScan() }.onFailure { Log.w("BlePlugin", "Stopping scan", it) }
-        runCatching { releaseServer() }.onFailure { Log.w("BlePlugin", "Stopping peripheral", it) }
-        connections.keys.forEach { runCatching { releaseConnection(it) }.onFailure { e -> Log.w("BlePlugin", "Disconnecting peer", e) } }
-        scanner = null
-    }
-
-    @Command
-    fun shutdown(invoke: Invoke) {
-        cleanup.invokeOnCompletion { invoke.resolve() }
-        cleanup.start()
+    private suspend fun resetAll(notify: Boolean) {
+        releaseScan(null, notify)
+        releaseServer(null, notify)
+        connections.keys.toList().forEach { releaseConnection(it, notify) }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
-        if (activity === this.activity) cleanup.start()
-        super.onDestroy(activity)
+        if (activity !== this.activity) return
+        runCatching { context.unregisterReceiver(receiver) }
+        runBlocking { withTimeoutOrNull(2_000) { resetAll(notify = false) } }
+        scope.cancel()
     }
 }

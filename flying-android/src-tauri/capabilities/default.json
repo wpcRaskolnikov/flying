@@ -12,7 +12,6 @@
     "clipboard-manager:default",
     "clipboard-manager:allow-write-text",
     "store:default",
-    "os:default",
-    "ble:default"
+    "os:default"
   ]
 }

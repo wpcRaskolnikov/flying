@@ -51,17 +51,10 @@ impl WifiRoles {
         .map_err(|_| "Timed out checking Wi-Fi access".to_string())?
         .map_err(|e| e.to_string())
     }
-
-    pub const fn legacy() -> Self {
-        Self {
-            host: true,
-            join: true,
-        }
-    }
 }
 
 fn priority(os: &str) -> u8 {
-    match os.to_ascii_lowercase().as_str() {
+    match os {
         "windows" => 3,
         "linux" => 2,
         "android" => 1,
@@ -69,17 +62,13 @@ fn priority(os: &str) -> u8 {
     }
 }
 
-/// Older offers carry only the OS. Prefer the receiver when both can host at equal priority.
+/// Prefer the receiver when both can host at equal priority.
 pub fn receiver_hosts(
     receiver_os: &str,
     receiver: WifiRoles,
     sender_os: &str,
-    sender: Option<WifiRoles>,
+    sender: WifiRoles,
 ) -> Result<bool, String> {
-    let sender = sender.unwrap_or(WifiRoles {
-        host: true,
-        join: true,
-    });
     let receiver_rank = priority(receiver_os);
     let sender_rank = priority(sender_os);
     let receiver_can_host = receiver_rank > 0 && receiver.host && sender.join;
@@ -147,9 +136,6 @@ impl Endpoint {
                 (result, hotspot.stop().await)
             }
             Self::Join(creds) => {
-                if creds.port == 0 {
-                    return Err("Invalid hotspot transfer port".into());
-                }
                 let mut options = ConnectOptions::new(creds.ssid, creds.password);
                 options.timeout = JOIN_TIMEOUT;
                 let connection = app
@@ -192,8 +178,6 @@ async fn connect_gateway(connection: &WifiConnection<Wry>, port: u16) -> Result<
     timeout(CONNECT_TIMEOUT, async {
         loop {
             let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
-            // A WifiNetworkSpecifier network is not Android's default network. Bind every
-            // new socket before connecting, without rerouting other application traffic.
             #[cfg(target_os = "android")]
             connection.bind_socket(&socket).map_err(|e| e.to_string())?;
             if let Ok(Ok(stream)) = timeout(Duration::from_secs(3), socket.connect(addr)).await {
@@ -220,11 +204,11 @@ mod tests {
     };
 
     #[test]
-    fn host_priority_and_legacy_offers() {
+    fn host_priority() {
         let platforms = ["windows", "linux", "android", "macos"];
         for (i, receiver) in platforms.iter().enumerate() {
             for (j, sender) in platforms.iter().enumerate() {
-                let result = receiver_hosts(receiver, BOTH, sender, None);
+                let result = receiver_hosts(receiver, BOTH, sender, BOTH);
                 if i == 3 && j == 3 {
                     assert!(result.is_err());
                 } else {
@@ -236,9 +220,9 @@ mod tests {
 
     #[test]
     fn capabilities_override_os_priority() {
-        assert!(receiver_hosts("android", BOTH, "linux", Some(JOIN)).unwrap());
-        assert!(!receiver_hosts("linux", JOIN, "android", Some(BOTH)).unwrap());
-        assert!(receiver_hosts("linux", JOIN, "android", Some(JOIN)).is_err());
+        assert!(receiver_hosts("android", BOTH, "linux", JOIN).unwrap());
+        assert!(!receiver_hosts("linux", JOIN, "android", BOTH).unwrap());
+        assert!(receiver_hosts("linux", JOIN, "android", JOIN).is_err());
     }
 
     #[tokio::test]

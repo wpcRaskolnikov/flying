@@ -35,6 +35,10 @@ tracing = "0.1"
 anyhow = "1.0.102"
 tauri-plugin-os = "2"
 tauri-plugin-ble = { path = "../tauri-plugin-ble" }
+rs-matter-transport = "0.5.1"
+# Tauri moves BTP futures between Tokio workers, outside the Embassy executor.
+rs-matter-utils = { version = "0.5.1", features = ["send-sync"] }
+embassy-time = { version = "0.5", features = ["generic-queue-16"] }
 tauri-plugin-wifi = { path = "../tauri-plugin-wifi" }
 base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
