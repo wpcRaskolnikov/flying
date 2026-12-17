@@ -1,96 +1,137 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tauri::plugin::PermissionState;
+use uuid::Uuid;
 
-pub const EVENT_PEER_DISCOVERED: &str = "ble://peer-discovered";
-pub const EVENT_SIGNAL_RECEIVED: &str = "ble://signal-received";
+#[derive(Debug, Clone, Deserialize)]
+pub struct Permissions {
+    pub scan: PermissionState,
+    pub connect: PermissionState,
+    pub advertise: PermissionState,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+/// `None` means the backend cannot determine support before trying the operation.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum DeviceKind {
+pub struct Capabilities {
+    pub has_adapter: bool,
+    pub can_scan: Option<bool>,
+    pub can_advertise: Option<bool>,
+    pub can_gatt_client: Option<bool>,
+    pub can_gatt_server: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterState {
     #[default]
     Unknown,
-    Desktop,
-    Mobile,
+    Unavailable,
+    Unauthorized,
+    PoweredOff,
+    PoweredOn,
 }
 
-impl DeviceKind {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            DeviceKind::Unknown => 0,
-            DeviceKind::Desktop => 1,
-            DeviceKind::Mobile => 2,
+/// Opaque OS identifier from a scan, not necessarily a MAC or persistent identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct PeripheralId(pub String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub(crate) struct ConnectionId(pub u64);
+/// Local, single-use reply capability. Not supplied by the remote device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId(pub(crate) u128);
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanOptions {
+    /// Match any listed service, or all peripherals if empty.
+    pub service_uuids: Vec<Uuid>,
+    pub min_rssi: Option<i16>,
+    pub allow_duplicates: bool,
+}
+
+impl ScanOptions {
+    pub(crate) fn matches(&self, result: &ScanResult) -> bool {
+        result.rssi >= self.min_rssi
+            && (self.service_uuids.is_empty()
+                || result
+                    .service_uuids
+                    .iter()
+                    .any(|uuid| self.service_uuids.contains(uuid)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub peripheral_id: PeripheralId,
+    pub name: Option<String>,
+    pub rssi: Option<i16>,
+    pub service_uuids: Vec<Uuid>,
+    #[serde(with = "crate::protocol::b64_map")]
+    pub manufacturer_data: HashMap<u16, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManufacturerData {
+    pub company_id: u16,
+    #[serde(with = "crate::protocol::b64")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeripheralOptions {
+    #[serde(flatten)]
+    pub profile: GattProfile,
+    pub local_name: Option<String>,
+    pub manufacturer_data: Option<ManufacturerData>,
+}
+
+/// GATT profile shared by a client and its local peripheral counterpart.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GattProfile {
+    pub service_uuid: Uuid,
+    pub request_char_uuid: Uuid,
+    pub response_char_uuid: Uuid,
+}
+
+impl GattProfile {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.request_char_uuid == self.response_char_uuid {
+            return Err(crate::Error::InvalidOptions(
+                "characteristic UUIDs must differ",
+            ));
         }
+        Ok(())
     }
 
-    pub fn from_u8(value: u8) -> Self {
-        match value {
-            1 => DeviceKind::Desktop,
-            2 => DeviceKind::Mobile,
-            _ => DeviceKind::Unknown,
+    pub fn new(service_uuid: Uuid, request_char_uuid: Uuid, response_char_uuid: Uuid) -> Self {
+        Self {
+            service_uuid,
+            request_char_uuid,
+            response_char_uuid,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalDeviceInfo {
-    /// 8-character lowercase hex identifier (4 bytes), persisted per installation.
-    pub device_id: String,
-    /// Human-readable device nickname.
-    pub name: String,
-    pub device_kind: DeviceKind,
+impl PeripheralOptions {
+    pub fn new(profile: GattProfile) -> Self {
+        Self {
+            profile,
+            local_name: None,
+            manufacturer_data: None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlePeer {
-    pub device_id: String,
-    pub name: String,
-    pub device_kind: DeviceKind,
-    /// Platform-specific BLE address or identifier used to establish a GATT connection.
-    pub ble_address: String,
-    pub rssi: i16,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PermissionStatus {
-    pub granted: bool,
-    pub bluetooth_enabled: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendSignalRequest {
-    pub ble_address: String,
-    pub payload: String,
-    /// Timeout waiting for a framed response on the Read characteristic, in milliseconds (default: 65000).
-    pub timeout_ms: Option<u64>,
-    /// When true, keep the GATT session open after receiving the response for follow-up signals.
-    pub keep_alive: Option<bool>,
-    /// When false, write the signal without polling for a response (default: true).
-    pub wait_for_response: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SignalResponse {
-    pub payload: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DisconnectPeerRequest {
-    pub ble_address: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReplySignalRequest {
-    pub payload: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomingSignalEvent {
-    pub payload: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundEvent {
+    Message(Vec<u8>),
+    Request {
+        request_id: RequestId,
+        data: Vec<u8>,
+    },
 }

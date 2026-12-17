@@ -1,24 +1,27 @@
 [package]
 name = "tauri-plugin-ble"
 version = "0.1.0"
-authors = ["wpcRaskolnikov <22pcwang@stu.edu.cn>"]
-description = "Cross-platform BLE discovery and GATT signaling plugin for Flying"
+authors = [ "You" ]
+description = ""
 edition = "2024"
 rust-version = "1.92"
 exclude = ["/examples", "/dist-js", "/guest-js", "/node_modules"]
 links = "tauri-plugin-ble"
 
 [dependencies]
-tauri = { version = "2.13.0" }
+base64 = "0.23"
 serde = "1.0"
-serde_json = "1.0"
+tauri = { version = "2.13.0" }
 thiserror = "2"
-tracing = "0.1"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+serde_json = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+futures-util = "0.3"
 simplersble = "1.5.1"
-futures-util = "0.3.34"
-tokio = { version = "1", features = ["sync", "time", "rt"] }
 
 [build-dependencies]
 tauri-plugin = { version = "2.8.0", features = ["build"] }
