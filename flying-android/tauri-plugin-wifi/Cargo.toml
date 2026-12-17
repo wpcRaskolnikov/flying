@@ -38,11 +38,14 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
 libc = "0.2"
 objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFArray", "CFString"] }
+objc2-core-location = "0.3.2"
 objc2-core-wlan = "0.3.2"
 objc2-foundation = "0.3.2"
-objc2-core-location = "0.3.2"
+objc2-system-configuration = { version = "0.3.2", default-features = false, features = ["SCDynamicStore", "SCSchemaDefinitions"] }
 
 [build-dependencies]
 tauri-plugin = { version = "2.8.0", features = ["build"] }

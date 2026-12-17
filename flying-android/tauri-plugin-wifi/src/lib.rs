@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
 pub use tauri::plugin::PermissionState;
 use tauri::{
-    AppHandle, Manager, Runtime,
+    Manager, Runtime,
     plugin::{Builder, PluginApi, TauriPlugin},
 };
 
@@ -44,7 +44,7 @@ impl<R: Runtime, T: Manager<R>> WifiExt<R> for T {
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("wifi")
         .setup(|app, api| {
-            app.manage(Wifi::new(app, api)?);
+            app.manage(Wifi::new(api)?);
             Ok(())
         })
         .on_event(|app, event| {
@@ -57,18 +57,16 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 
 pub struct Wifi<R: Runtime> {
     sessions: Arc<SessionManager>,
-    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[cfg(target_os = "android")]
     backend: platform::Backend<R>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(not(target_os = "android"))]
     backend: platform::Backend,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(not(target_os = "android"))]
     runtime: std::marker::PhantomData<fn() -> R>,
 }
 
 impl<R: Runtime> Wifi<R> {
-    fn new<C: DeserializeOwned>(app: &AppHandle<R>, api: PluginApi<R, C>) -> Result<Self> {
-        #[cfg(not(target_os = "macos"))]
-        let _ = app;
+    fn new<C: DeserializeOwned>(api: PluginApi<R, C>) -> Result<Self> {
         #[cfg(not(target_os = "android"))]
         let _ = api;
 
@@ -76,11 +74,9 @@ impl<R: Runtime> Wifi<R> {
             sessions: SessionManager::new(),
             #[cfg(target_os = "android")]
             backend: platform::Backend::new(api)?,
-            #[cfg(target_os = "macos")]
-            backend: platform::Backend::new(app),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(not(target_os = "android"))]
             backend: platform::Backend,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(not(target_os = "android"))]
             runtime: std::marker::PhantomData,
         })
     }

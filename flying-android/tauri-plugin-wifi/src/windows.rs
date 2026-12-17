@@ -19,12 +19,12 @@ use windows::{
             WiFi::{
                 WLAN_API_VERSION_2_0, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_MODE,
                 WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO, WLAN_INTERFACE_STATE,
-                WLAN_MAX_NAME_LENGTH, WlanCloseHandle, WlanConnect, WlanDisconnect,
-                WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-                dot11_BSS_type_infrastructure, wlan_connection_mode_auto,
-                wlan_connection_mode_profile, wlan_connection_mode_temporary_profile,
-                wlan_interface_state_connected, wlan_interface_state_disconnected,
-                wlan_intf_opcode_current_connection, wlan_intf_opcode_interface_state,
+                WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
+                WlanOpenHandle, WlanQueryInterface, dot11_BSS_type_infrastructure,
+                wlan_connection_mode_auto, wlan_connection_mode_profile,
+                wlan_connection_mode_temporary_profile, wlan_interface_state_connected,
+                wlan_interface_state_disconnected, wlan_intf_opcode_current_connection,
+                wlan_intf_opcode_interface_state,
             },
         },
         Networking::WinSock::AF_INET,
@@ -89,14 +89,7 @@ impl Backend {
     }
 
     pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
-        blocking(move || {
-            check_cancelled(&ctx)?;
-            match request {
-                Request::Connect(credentials) => Session::run(&ctx, credentials),
-                Request::Hotspot => Hotspot::run(&ctx),
-            }
-        })
-        .await
+        blocking(move || Session::run(&ctx, request)).await
     }
 }
 
@@ -156,25 +149,6 @@ fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
         remaining -= step;
     }
     ctx.is_cancelled()
-}
-
-fn wait_ready(ctx: &Context, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
-    loop {
-        check_cancelled(ctx)?;
-        if ready()? {
-            return Ok(());
-        }
-        thread::sleep(ACTIVATION_POLL_INTERVAL);
-    }
-}
-
-fn monitor(ctx: &Context, active: impl Fn() -> Result<bool>) -> Result<()> {
-    while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
-        if !active().unwrap_or(false) && !ctx.is_cancelled() {
-            return Err(Error::Lost);
-        }
-    }
-    Ok(())
 }
 
 fn win32_result(code: u32, operation: &str) -> Result<()> {
@@ -300,12 +274,14 @@ impl Wlan {
     }
 }
 
-struct Session {
-    wlan: Wlan,
-    connection: Arc<Connection>,
-    previous_profile: Option<[u16; WLAN_MAX_NAME_LENGTH as usize]>,
+enum Session {
+    Station {
+        wlan: Wlan,
+        connection: Arc<Connection>,
+        previous_profile: Option<Box<[u16]>>,
+    },
+    AccessPoint(Publisher),
 }
-
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -313,15 +289,19 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn run(ctx: &Context, credentials: Credentials) -> Result<()> {
-        let session = Self::start(ctx, credentials)?;
-        wait_ready(ctx, || session.connection.is_active(&session.wlan))?;
+    fn run(ctx: &Context, request: Request) -> Result<()> {
         check_cancelled(ctx)?;
-        ctx.ready(SessionData::Connection(Arc::clone(&session.connection)))?;
-        monitor(ctx, || session.connection.is_active(&session.wlan))
+        let (session, data) = match request {
+            Request::Connect(credentials) => Self::connect(ctx, credentials)?,
+            Request::Hotspot => Self::hotspot(ctx)?,
+        };
+        session.wait_ready(ctx)?;
+        check_cancelled(ctx)?;
+        ctx.ready(data)?;
+        session.monitor(ctx)
     }
 
-    fn start(ctx: &Context, credentials: Credentials) -> Result<Self> {
+    fn connect(ctx: &Context, credentials: Credentials) -> Result<(Self, SessionData)> {
         let wlan = Wlan::open()?;
         let interfaces = wlan.interfaces()?;
         if interfaces.is_empty() {
@@ -344,7 +324,7 @@ impl Session {
                     || old.wlanConnectionMode == wlan_connection_mode_auto)
                     && old.strProfileName[0] != 0
             })
-            .map(|old| old.strProfileName);
+            .map(|old| Box::<[u16]>::from(old.strProfileName));
 
         let Credentials { ssid, password } = credentials;
         let connection = Arc::new(Connection {
@@ -355,25 +335,93 @@ impl Session {
         let xml = temporary_profile(&connection.profile_name, &connection.ssid, &password);
         check_cancelled(ctx)?;
         wlan.connect(&guid, wlan_connection_mode_temporary_profile, &xml)?;
-        Ok(Self {
+        let session = Self::Station {
             wlan,
-            connection,
+            connection: Arc::clone(&connection),
             previous_profile,
-        })
+        };
+        Ok((session, SessionData::Connection(connection)))
+    }
+
+    fn hotspot(ctx: &Context) -> Result<(Self, SessionData)> {
+        let credentials = Credentials::generate();
+        let publisher = Publisher::new().map_err(|error| {
+            if error.code() == REGDB_E_CLASSNOTREG {
+                Error::Unsupported
+            } else {
+                error.into()
+            }
+        })?;
+
+        let advertisement = publisher.Advertisement()?;
+        advertisement.SetIsAutonomousGroupOwnerEnabled(true)?;
+
+        let legacy = advertisement.LegacySettings()?;
+        legacy.SetIsEnabled(true)?;
+        legacy.SetSsid(&HSTRING::from(&credentials.ssid))?;
+
+        let credential = PasswordCredential::new()?;
+        credential.SetPassword(&HSTRING::from(&credentials.password))?;
+        legacy.SetPassphrase(&credential)?;
+
+        check_cancelled(ctx)?;
+        // Keep the cleanup guard alive even if Start fails.
+        let session = Self::AccessPoint(publisher.clone());
+        publisher.Start()?;
+        Ok((session, SessionData::Hotspot(credentials)))
+    }
+
+    fn wait_ready(&self, ctx: &Context) -> Result<()> {
+        loop {
+            check_cancelled(ctx)?;
+            if self.is_active()? {
+                return Ok(());
+            }
+            thread::sleep(ACTIVATION_POLL_INTERVAL);
+        }
+    }
+
+    fn is_active(&self) -> Result<bool> {
+        match self {
+            Self::Station {
+                wlan, connection, ..
+            } => connection.is_active(wlan),
+            Self::AccessPoint(publisher) => match publisher.Status()? {
+                PublisherStatus::Started => Ok(true),
+                PublisherStatus::Created => Ok(false),
+                status => Err(Error::Platform(format!(
+                    "Wi-Fi Direct publisher status: {status:?}"
+                ))),
+            },
+        }
+    }
+
+    fn monitor(&self, ctx: &Context) -> Result<()> {
+        while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
+            if !self.is_active().unwrap_or(false) && !ctx.is_cancelled() {
+                return Err(Error::Lost);
+            }
+        }
+        Ok(())
     }
 
     fn cleanup(&self) -> Result<()> {
-        let guid = &self.connection.guid;
-        if let Some(profile) = &self.previous_profile {
-            match self.wlan.current(guid)? {
-                Some(current) if !self.connection.matches(&current) => return Ok(()),
-                None if self.wlan.state(guid)? != wlan_interface_state_disconnected => {
-                    return Ok(());
-                }
+        let (wlan, connection, previous_profile) = match self {
+            Self::AccessPoint(publisher) => return Ok(publisher.Stop()?),
+            Self::Station {
+                wlan,
+                connection,
+                previous_profile,
+            } => (wlan, connection, previous_profile),
+        };
+        let guid = &connection.guid;
+        if let Some(profile) = previous_profile {
+            match wlan.current(guid)? {
+                Some(current) if !connection.matches(&current) => return Ok(()),
+                None if wlan.state(guid)? != wlan_interface_state_disconnected => return Ok(()),
                 _ => {}
             }
-            if self
-                .wlan
+            if wlan
                 .connect(guid, wlan_connection_mode_profile, profile)
                 .is_ok()
             {
@@ -381,9 +429,8 @@ impl Session {
             }
         }
 
-        // WlanDisconnect targets the entire interface, not a specific connection request.
-        if self.connection.is_active(&self.wlan)? {
-            self.wlan.disconnect(guid)?;
+        if connection.is_active(wlan)? {
+            wlan.disconnect(guid)?;
         }
         Ok(())
     }
@@ -438,55 +485,5 @@ fn gateway(guid: &GUID) -> Result<Option<Ipv4Addr>> {
             .map(|row| Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()));
         FreeMibTable(table.cast());
         Ok(best)
-    }
-}
-
-struct Hotspot(Publisher);
-impl Drop for Hotspot {
-    fn drop(&mut self) {
-        let _ = self.0.Stop();
-    }
-}
-
-impl Hotspot {
-    fn start(ctx: &Context, credentials: &Credentials) -> Result<Self> {
-        let publisher = Publisher::new().map_err(|error| {
-            if error.code() == REGDB_E_CLASSNOTREG {
-                Error::Unsupported
-            } else {
-                error.into()
-            }
-        })?;
-
-        let advertisement = publisher.Advertisement()?;
-        advertisement.SetIsAutonomousGroupOwnerEnabled(true)?;
-
-        let legacy = advertisement.LegacySettings()?;
-        legacy.SetIsEnabled(true)?;
-        legacy.SetSsid(&HSTRING::from(&credentials.ssid))?;
-
-        let credential = PasswordCredential::new()?;
-        credential.SetPassword(&HSTRING::from(&credentials.password))?;
-        legacy.SetPassphrase(&credential)?;
-
-        check_cancelled(ctx)?;
-        let hotspot = Self(publisher);
-        hotspot.0.Start()?;
-        wait_ready(ctx, || match hotspot.0.Status()? {
-            PublisherStatus::Started => Ok(true),
-            PublisherStatus::Created => Ok(false),
-            status => Err(Error::Platform(format!(
-                "Wi-Fi Direct failed to start: {status:?}"
-            ))),
-        })?;
-        Ok(hotspot)
-    }
-
-    fn run(ctx: &Context) -> Result<()> {
-        let credentials = Credentials::generate();
-        let hotspot = Self::start(ctx, &credentials)?;
-        check_cancelled(ctx)?;
-        ctx.ready(SessionData::Hotspot(credentials))?;
-        monitor(ctx, || Ok(hotspot.0.Status()? == PublisherStatus::Started))
     }
 }
