@@ -3,7 +3,7 @@
 use super::{SignalMessage, identity};
 use rs_matter_transport::network::{BtAddr, MAX_RX_PACKET_SIZE, btp::Btp};
 use std::time::Duration;
-use tauri::{AppHandle, Wry};
+use tauri::AppHandle;
 use tauri_plugin_ble::{BleConnection, BleExt, BlePeripheral, PeripheralEvent};
 use tokio::{sync::mpsc, time::timeout};
 
@@ -39,9 +39,9 @@ impl Channel {
 }
 
 enum Gatt<'a> {
-    Client(&'a mut BleConnection<Wry>),
+    Client(&'a mut BleConnection),
     Server {
-        server: &'a mut BlePeripheral<Wry>,
+        server: &'a mut BlePeripheral,
         subscribed: bool,
     },
 }
@@ -161,7 +161,7 @@ pub(super) async fn connect<T>(
     result
 }
 
-pub(super) async fn serve(server: &mut BlePeripheral<Wry>, mut accept: impl FnMut(Channel)) {
+pub(super) async fn serve(server: &mut BlePeripheral, mut accept: impl FnMut(Channel)) {
     while let Some(event) = server.recv().await {
         if matches!(event, PeripheralEvent::Connected) {
             let (channel, driver) = session(Gatt::Server {

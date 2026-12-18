@@ -13,6 +13,8 @@ pub enum Error {
     Unsupported,
     #[error("No BLE adapter detected")]
     NoAdapter,
+    #[error("Bluetooth is turned off")]
+    Disabled,
     #[error("BLE access denied")]
     PermissionDenied,
     #[error("BLE resource is busy")]

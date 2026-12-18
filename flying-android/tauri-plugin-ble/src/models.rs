@@ -1,6 +1,13 @@
 use std::collections::HashMap;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub has_adapter: bool,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanResult {
@@ -15,16 +22,16 @@ pub struct ScanResult {
 #[serde(rename_all = "camelCase")]
 pub struct GattProfile {
     pub service_uuid: Uuid,
-    pub request_char_uuid: Uuid,
-    pub response_char_uuid: Uuid,
+    pub write_char_uuid: Uuid,
+    pub indicate_char_uuid: Uuid,
 }
 
 impl GattProfile {
-    pub fn new(service_uuid: Uuid, request_char_uuid: Uuid, response_char_uuid: Uuid) -> Self {
+    pub fn new(service_uuid: Uuid, write_char_uuid: Uuid, indicate_char_uuid: Uuid) -> Self {
         Self {
             service_uuid,
-            request_char_uuid,
-            response_char_uuid,
+            write_char_uuid,
+            indicate_char_uuid,
         }
     }
 }
@@ -52,9 +59,4 @@ pub enum PeripheralEvent {
     Subscribed,
     Write(Vec<u8>),
     Disconnected,
-}
-
-pub(crate) fn clamp_mtu(mtu: usize) -> usize {
-    // BlueZ may underflow a zero MTU; GATT attributes are capped at 512 bytes.
-    if (20..=512).contains(&mtu) { mtu } else { 20 }
 }

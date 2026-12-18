@@ -265,6 +265,15 @@ fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: Nea
         }
     }
 
+    // Scan updates can omit manufacturer data while carrying the system name.
+    if incoming.kind == DeviceKind::Unknown
+        && let Some(existing) = map.get(&target_key)
+        && existing.peer.manu_name.is_some()
+    {
+        incoming.manu_name = existing.peer.manu_name.clone();
+        incoming.kind = DeviceKind::Mobile;
+    }
+
     if incoming.kind == DeviceKind::Unknown && !is_placeholder_name(&incoming.name) {
         map.retain(|k, v| {
             *k == target_key
@@ -373,6 +382,9 @@ pub async fn nearby_update_config(
         let mut cfg = state.config.lock().unwrap();
         if let Some(name) = device_name {
             let trimmed = name.trim().to_string();
+            if cfg!(target_os = "android") && trimmed.len() > identity::MANU_NAME_BYTES {
+                return Err("Android BLE nicknames must fit in 5 UTF-8 bytes".into());
+            }
             if !trimmed.is_empty() && trimmed != cfg.device_name {
                 save_setting(&app, KEY_DEVICE_NAME, trimmed.as_str());
                 cfg.device_name = trimmed;
@@ -516,7 +528,11 @@ async fn watch_ble_recovery(app: AppHandle, state: Arc<NearbyState>) {
                     app.ble().check_permissions().await,
                     Ok(PermissionState::Granted)
                 )
-                && app.ble().is_enabled().await.unwrap_or(false)
+                && app
+                    .ble()
+                    .capabilities()
+                    .await
+                    .is_ok_and(|caps| caps.enabled)
                 && let Ok(_transfer) = state.transfer_lock.try_lock()
                 && let Err(e) = start_ble_internal(&app, &state, false).await
             {
@@ -570,7 +586,11 @@ async fn start_ble(
     if permission.map_err(|e| e.to_string())? != PermissionState::Granted {
         return Err("Bluetooth permissions not granted".into());
     }
-    if !ble.is_enabled().await.map_err(|e| e.to_string())? {
+    let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
+    if !caps.has_adapter {
+        return Err("No Bluetooth adapter detected".into());
+    }
+    if !caps.enabled {
         return Err("Bluetooth is turned off".into());
     }
     let (local_id, options) = {
@@ -648,7 +668,11 @@ async fn build_service_state(
         app.ble().check_permissions().await,
         Ok(PermissionState::Granted)
     );
-    let bluetooth_enabled = app.ble().is_enabled().await.unwrap_or(false);
+    let bluetooth_enabled = app
+        .ble()
+        .capabilities()
+        .await
+        .is_ok_and(|caps| caps.enabled);
     let (enabled, device_id, device_name) = {
         let cfg = state.config.lock().unwrap();
         (cfg.enabled, cfg.device_id.clone(), cfg.device_name.clone())
@@ -1349,19 +1373,11 @@ fn local_os_name() -> &'static str {
 }
 
 fn default_device_name() -> String {
-    #[cfg(target_os = "android")]
-    {
-        "Flying Android".to_string()
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .or_else(|_| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Flying Desktop".to_string())
-    }
+    use petname::{Generator, Petnames};
+
+    let mut names = Petnames::small();
+    names.retain(|word| word.len() <= identity::MANU_NAME_BYTES);
+    names.generate_one(1, "").expect("short petname noun")
 }
 
 fn generate_random_device_id() -> String {
@@ -1389,6 +1405,7 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
     let device_name = store
         .get(KEY_DEVICE_NAME)
         .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| {
             let fresh = default_device_name();
             store.set(KEY_DEVICE_NAME, serde_json::json!(fresh));
@@ -1500,6 +1517,13 @@ mod tests {
     }
 
     #[test]
+    fn initial_nickname_fits_android_advertisement() {
+        let name = default_device_name();
+        assert!(!name.is_empty() && name.len() < 6);
+        assert_eq!(name.split_whitespace().count(), 1);
+    }
+
+    #[test]
     fn peer_dedup_merges_placeholder_and_rpa_rotation() {
         let mut map = HashMap::new();
 
@@ -1508,6 +1532,7 @@ mod tests {
             NearbyPeerDto {
                 device_id: "aaaa1111".into(),
                 name: "Flying-aaaa".into(),
+                manu_name: None,
                 kind: DeviceKind::Unknown,
                 ble_address: "AA:BB:CC:DD:EE:01".into(),
                 rssi: -60,
@@ -1518,6 +1543,7 @@ mod tests {
             NearbyPeerDto {
                 device_id: "deadbeef".into(),
                 name: "DESKTOP-TEST".into(),
+                manu_name: None,
                 kind: DeviceKind::Desktop,
                 ble_address: "AA:BB:CC:DD:EE:01".into(),
                 rssi: -55,
@@ -1534,6 +1560,7 @@ mod tests {
             NearbyPeerDto {
                 device_id: "11111111".into(),
                 name: "DESKTOP-WIN".into(),
+                manu_name: None,
                 kind: DeviceKind::Unknown,
                 ble_address: "10:20:30:40:50:01".into(),
                 rssi: -65,
@@ -1544,6 +1571,7 @@ mod tests {
             NearbyPeerDto {
                 device_id: "22222222".into(),
                 name: "DESKTOP-WIN".into(),
+                manu_name: None,
                 kind: DeviceKind::Unknown,
                 ble_address: "10:20:30:40:50:02".into(),
                 rssi: -58,

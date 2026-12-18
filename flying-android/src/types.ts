@@ -41,6 +41,7 @@ export type NearbyDeviceKind = "desktop" | "mobile" | "unknown";
 export interface NearbyPeerDto {
   deviceId: string;
   name: string;
+  manuName?: string;
   kind: NearbyDeviceKind;
   bleAddress: string;
   rssi: number;

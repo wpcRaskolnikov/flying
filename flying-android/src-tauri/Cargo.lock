@@ -1896,13 +1896,15 @@ dependencies = [
 
 [[package]]
 name = "flying-android"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "embassy-time",
  "flying",
  "futures-util",
+ "hostname",
+ "petname",
  "ring",
  "rs-matter-transport",
  "rs-matter-utils",
@@ -6828,6 +6830,7 @@ dependencies = [
  "tauri-plugin",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

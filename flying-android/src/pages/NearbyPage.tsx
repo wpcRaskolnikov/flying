@@ -587,6 +587,12 @@ function NearbyPage() {
         ) : (
           peers.map((peer) => {
             const Icon = deviceIcons[peer.kind] ?? DeviceIcon;
+            const displayName =
+              peer.manuName && peer.manuName !== peer.name
+                ? peer.name === `Flying-${peer.deviceId.slice(0, 4)}`
+                  ? peer.manuName
+                  : `${peer.manuName} - ${peer.name}`
+                : peer.name;
             const transfer = transfers[peer.deviceId];
             const transferActive =
               transfer?.status === "waiting" ||
@@ -617,10 +623,10 @@ function NearbyPage() {
                       <Icon color="primary" />
                       <Typography
                         noWrap
-                        title={peer.name}
+                        title={displayName}
                         sx={{ flex: 1, fontWeight: 500 }}
                       >
-                        {peer.name}
+                        {displayName}
                       </Typography>
                       <Chip
                         label="BLE"
@@ -631,7 +637,7 @@ function NearbyPage() {
                     </Stack>
                     {isDropTarget && (
                       <Typography variant="caption" color="primary">
-                        Drop to send directly to {peer.name}
+                        Drop to send directly to {displayName}
                       </Typography>
                     )}
                   </Stack>

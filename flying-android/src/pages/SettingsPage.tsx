@@ -14,6 +14,7 @@ import { Folder as FolderIcon } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
+import { platform } from "@tauri-apps/plugin-os";
 import { useAtom } from "jotai";
 import { portAtom } from "../store";
 import { useSnackbar } from "../hooks";
@@ -25,6 +26,8 @@ function SettingsPage() {
   const [port, setPort] = useAtom(portAtom);
   const [version, setVersion] = useState<string>("");
   const [deviceName, setDeviceName] = useState<string>("");
+  const [isAndroid] = useState(() => platform() === "android");
+  const nameTooLong = isAndroid && new TextEncoder().encode(deviceName.trim()).length > 5;
   const [nearbyEnabled, setNearbyEnabled] = useState<boolean>(true);
   const [savingNearby, setSavingNearby] = useState<boolean>(false);
   const { showSnackbar } = useSnackbar();
@@ -59,7 +62,7 @@ function SettingsPage() {
 
   const handleSaveDeviceName = async () => {
     const trimmed = deviceName.trim();
-    if (!trimmed) return;
+    if (!trimmed || nameTooLong) return;
     setSavingNearby(true);
     try {
       const updated = await invoke<NearbyServiceState>("nearby_update_config", {
@@ -167,6 +170,8 @@ function SettingsPage() {
             <TextField
               fullWidth
               placeholder="Device nickname"
+              error={nameTooLong}
+              helperText={isAndroid ? "BLE nickname: up to 5 UTF-8 bytes" : undefined}
               value={deviceName}
               onChange={(e) => setDeviceName(e.target.value)}
               onKeyDown={(e) => {
@@ -180,7 +185,7 @@ function SettingsPage() {
             <Button
               variant="outlined"
               size="small"
-              disabled={savingNearby || !deviceName.trim()}
+              disabled={savingNearby || !deviceName.trim() || nameTooLong}
               onClick={handleSaveDeviceName}
             >
               Save

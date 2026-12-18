@@ -36,8 +36,8 @@ private class ScanSession(val id: Long, val adapter: Adapter, val scope: Corouti
 private class ConnectionSession(
     val peer: Peripheral,
     val service: BluetoothUUID,
-    val request: BluetoothUUID,
-    val response: BluetoothUUID,
+    val writeChar: BluetoothUUID,
+    val indicateChar: BluetoothUUID,
     val scope: CoroutineScope
 ) {
     suspend fun awaitIndications() {
@@ -49,7 +49,7 @@ private class ConnectionSession(
             delay(100)
             if (!peer.isConnected) throw Disconnected()
             val value = try {
-                peer.read(service, response, cccd)
+                peer.read(service, indicateChar, cccd)
             } catch (error: SimpleDroidBleException) {
                 // Android may reject the read while the descriptor write is pending.
                 lastError = error
@@ -58,7 +58,7 @@ private class ConnectionSession(
             if (value.size == 2 && (value[0].toInt() and 0x02) != 0) return
             lastError = null
         }
-        throw IllegalStateException("BLE indication subscription not confirmed for $response", lastError)
+        throw IllegalStateException("BLE indication subscription not confirmed for $indicateChar", lastError)
     }
 }
 
@@ -68,8 +68,8 @@ private class ServerSession(
     private val scope: CoroutineScope,
     private val emit: (String, Any) -> Unit
 ) {
-    private var request: LocalCharacteristic? = null
-    private var response: LocalCharacteristic? = null
+    private var writeChar: LocalCharacteristic? = null
+    private var indicateChar: LocalCharacteristic? = null
     private var client: String? = null
 
     // Emit under the lock so a write never overtakes the clientConnected that admitted it.
@@ -105,17 +105,17 @@ private class ServerSession(
             local.setAdvertisedManufacturerData(args.getInt("companyId"), args.bytes("manufacturerData"))
         }
         val service = local.addService(uuid)
-        request = service.addCharacteristic(
-            BluetoothUUID(args.getString("requestCharUuid")),
+        writeChar = service.addCharacteristic(
+            BluetoothUUID(args.getString("writeCharUuid")),
             LocalCharacteristicCapability.WriteRequest
         )
-        response = service.addCharacteristic(
-            BluetoothUUID(args.getString("responseCharUuid")),
+        indicateChar = service.addCharacteristic(
+            BluetoothUUID(args.getString("indicateCharUuid")),
             LocalCharacteristicCapability.Indicate
         )
-        request!!.setWriteHandler(::onWrite)
+        writeChar!!.setWriteHandler(::onWrite)
         scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            response!!.onSubscribed.collect { onSubscribed() }
+            indicateChar!!.onSubscribed.collect { onSubscribed() }
         }
         scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             local.onClientConnected.collect { onClient(it.value, true) }
@@ -129,7 +129,7 @@ private class ServerSession(
     @Synchronized
     fun indicate(data: ByteArray) {
         if (client == null) throw Disconnected()
-        response!!.value = data
+        indicateChar!!.value = data
     }
 
     suspend fun stop() {
@@ -137,7 +137,7 @@ private class ServerSession(
         try {
             local.stop()
         } finally {
-            request?.setWriteHandler(null)
+            writeChar?.setWriteHandler(null)
         }
     }
 }
@@ -212,10 +212,22 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private fun nativeAdapter(): Adapter = Adapter.getAdapters().firstOrNull() ?: throw NoAdapter()
 
     @Command
-    fun isEnabled(invoke: Invoke) {
-        val enabled = context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED && adapter?.state == BluetoothAdapter.STATE_ON
-        invoke.resolveObject(enabled)
+    fun capabilities(invoke: Invoke) {
+        val current = adapter
+        if (current != null && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            invoke.reject("Bluetooth access denied", "PERMISSION_DENIED")
+            return
+        }
+        try {
+            invoke.resolveObject(mapOf(
+                "hasAdapter" to (current != null),
+                "enabled" to (current?.state == BluetoothAdapter.STATE_ON)
+            ))
+        } catch (error: SecurityException) {
+            invoke.reject(error.message, "PERMISSION_DENIED")
+        }
     }
 
     @Command
@@ -353,8 +365,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         val session = ConnectionSession(
             peer,
             BluetoothUUID(args.getString("serviceUuid")),
-            BluetoothUUID(args.getString("requestCharUuid")),
-            BluetoothUUID(args.getString("responseCharUuid")),
+            BluetoothUUID(args.getString("writeCharUuid")),
+            BluetoothUUID(args.getString("indicateCharUuid")),
             childScope()
         )
         connections[id] = session
@@ -368,7 +380,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 if (!peer.isConnected || connections[id] !== session) throw Disconnected()
                 session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
-                        peer.indicate(session.service, session.response).collect { data ->
+                        peer.indicate(session.service, session.indicateChar).collect { data ->
                             if (connections[id] === session) {
                                 emit("indicated", mapOf("id" to id, "data" to data.toU8List()))
                             }
@@ -405,7 +417,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
         val data = args.bytes("data")
         launchCommand(invoke, session.scope) {
-            session.peer.writeRequest(session.service, session.request, data)
+            session.peer.writeRequest(session.service, session.writeChar, data)
         }
     }
 

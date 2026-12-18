@@ -4,22 +4,23 @@ version = "0.1.0"
 authors = ["wpcRaskolnikov <22pcwang@stu.edu.cn>"]
 description = "BLE scanning, advertising and raw GATT client/server for Tauri"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 exclude = ["/examples", "/dist-js", "/guest-js", "/node_modules"]
 links = "tauri-plugin-ble"
 
 [dependencies]
+futures-util = "0.3"
 serde = "1.0"
 tauri = { version = "2.13.0" }
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+tokio-util = "0.7.12"
 uuid = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 serde_json = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-futures-util = "0.3"
 simplersble = "1.5.1"
 
 [build-dependencies]

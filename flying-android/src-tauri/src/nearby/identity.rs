@@ -5,6 +5,9 @@ use uuid::{Uuid, uuid};
 pub(super) const SERVICE: Uuid = uuid!("f2000001-466c-7969-6e67-41697244726f");
 const COMPANY_ID: u16 = 0xffff;
 const IDENTITY_VERSION: u8 = 1;
+const ANDROID_NAME_VERSION: u8 = 2;
+// Legacy ADV: flags (3) + service (18) + manufacturer header (4) + version (1).
+pub(super) const MANU_NAME_BYTES: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +23,8 @@ pub enum DeviceKind {
 pub struct NearbyPeerDto {
     pub device_id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manu_name: Option<String>,
     pub kind: DeviceKind,
     pub ble_address: String,
     pub rssi: i16,
@@ -39,34 +44,55 @@ fn fnv1a(bytes: impl Iterator<Item = u8>) -> u32 {
     })
 }
 
+fn android_payload(name: &str) -> Vec<u8> {
+    let mut data = vec![ANDROID_NAME_VERSION];
+    data.extend_from_slice(
+        name[..name.floor_char_boundary(MANU_NAME_BYTES)]
+            .trim()
+            .as_bytes(),
+    );
+    data
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn local_name(nickname: &str, host: &str) -> String {
+    // LocalName replaces the scanner's identifier, so include the host here.
+    let mut name = nickname.trim().to_owned();
+    let host = host.trim();
+    if !host.is_empty() && !name.eq_ignore_ascii_case(host) && name.len() + 3 < 29 {
+        let end = host.floor_char_boundary(29 - name.len() - 3);
+        if end > 0 {
+            name.push_str(" - ");
+            name.push_str(&host[..end]);
+        }
+    }
+    name.truncate(name.floor_char_boundary(29));
+    name
+}
+
 pub(super) fn advertising(device_id: &str, device_name: &str) -> PeripheralOptions {
     let mut options = PeripheralOptions::new(profile());
-    if cfg!(any(target_os = "android", target_os = "linux")) {
-        // Legacy ADV: flags (3) + service (18) + manufacturer header (4) + identity (6).
+    if cfg!(target_os = "android") {
+        options.manufacturer_data = Some((COMPANY_ID, android_payload(device_name.trim())));
+    } else if cfg!(target_os = "linux") {
         let id = u32::from_str_radix(device_id, 16).unwrap_or_else(|_| fnv1a(device_id.bytes()));
         let [a, b, c, d] = id.to_be_bytes();
-        let kind = if cfg!(target_os = "android") {
-            DeviceKind::Mobile
-        } else {
-            DeviceKind::Desktop
-        };
+        let kind = DeviceKind::Desktop;
         options.manufacturer_data =
             Some((COMPANY_ID, vec![IDENTITY_VERSION, a, b, c, d, kind as u8]));
     }
 
-    // BlueZ can put LocalName in the scan response; CoreBluetooth manages placement.
-    // Reserve two bytes for the AD header. Android and WinRT control their own names.
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        let name = device_name.trim();
-        if !name.is_empty() {
-            options.local_name = Some(name[..name.floor_char_boundary(29)].to_owned());
-        }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let host = hostname::get().unwrap_or_default();
+        options.local_name = Some(local_name(device_name, &host.to_string_lossy()));
     }
     options
 }
 
 pub(super) fn peer(result: ScanResult) -> NearbyPeerDto {
     let ble_address = result.address;
+    let mut manu_name = None;
     let (id, kind) = match result.manufacturer_data.get(&COMPANY_ID).map(Vec::as_slice) {
         Some(&[IDENTITY_VERSION, a, b, c, d, kind, ..]) => {
             let kind = match kind {
@@ -76,12 +102,26 @@ pub(super) fn peer(result: ScanResult) -> NearbyPeerDto {
             };
             (u32::from_be_bytes([a, b, c, d]), kind)
         }
-        _ => {
+        payload => {
+            if let Some([ANDROID_NAME_VERSION, bytes @ ..]) = payload
+                && bytes.len() <= MANU_NAME_BYTES
+            {
+                manu_name = std::str::from_utf8(bytes)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains(char::is_control))
+                    .map(str::to_owned);
+            }
+            let kind = if manu_name.is_some() {
+                DeviceKind::Mobile
+            } else {
+                DeviceKind::Unknown
+            };
             let normalized = ble_address
                 .bytes()
                 .filter(|&b| b != b':' && b != b'-')
                 .map(|b| b.to_ascii_lowercase());
-            (fnv1a(normalized), DeviceKind::Unknown)
+            (fnv1a(normalized), kind)
         }
     };
     let device_id = format!("{id:08x}");
@@ -95,8 +135,63 @@ pub(super) fn peer(result: ScanResult) -> NearbyPeerDto {
     NearbyPeerDto {
         device_id,
         name,
+        manu_name,
         kind,
         ble_address,
         rssi: result.rssi.unwrap_or(-100),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(data: Vec<u8>) -> ScanResult {
+        ScanResult {
+            address: "AA:BB:CC:DD:EE:FF".into(),
+            name: Some("Pixel".into()),
+            rssi: Some(-55),
+            service_uuids: vec![SERVICE],
+            manufacturer_data: [(COMPANY_ID, data)].into(),
+        }
+    }
+
+    #[test]
+    fn android_nickname_survives_separate_scan_response() {
+        let mut map = std::collections::HashMap::new();
+        let mut first = report(android_payload("otter"));
+        first.name = None;
+        super::super::upsert_tracked_peer(&mut map, peer(first));
+        let mut second = report(vec![]);
+        second.manufacturer_data.clear();
+        super::super::upsert_tracked_peer(&mut map, peer(second));
+        assert_eq!(map.len(), 1);
+        let result = &map.values().next().unwrap().peer;
+        assert_eq!(result.kind, DeviceKind::Mobile);
+        assert_eq!(result.manu_name.as_deref(), Some("otter"));
+        assert_eq!(result.name, "Pixel");
+    }
+
+    #[test]
+    fn names_respect_utf8_and_legacy_packet_limits() {
+        let data = android_payload("猫ab猫");
+        assert_eq!(data.len(), 6);
+        assert_eq!(peer(report(data)).manu_name.as_deref(), Some("猫ab"));
+        assert_eq!(local_name("fox", "laptop"), "fox - laptop");
+        assert_eq!(local_name("fox", "Fox"), "fox");
+        assert!(local_name("fox", &"猫".repeat(12)).len() <= 29);
+        assert!(
+            peer(report(vec![ANDROID_NAME_VERSION, 255]))
+                .manu_name
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_identity_still_decodes() {
+        let old = peer(report(vec![1, 0x12, 0x34, 0x56, 0x78, 2]));
+        assert_eq!(old.device_id, "12345678");
+        assert_eq!(old.kind, DeviceKind::Mobile);
+        assert!(old.manu_name.is_none());
     }
 }
