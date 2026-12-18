@@ -152,7 +152,7 @@ function CollabEditPage() {
             justifyContent: "space-between",
           }}
         >
-          <Typography variant="body2" color="text.secondary">
+          <Typography variant="subtitle1" component="h2">
             Start Local Collaboration Server
           </Typography>
           <Switch
@@ -169,7 +169,7 @@ function CollabEditPage() {
         )}
 
         <Box sx={{ display: "flex", gap: 1, alignItems: "center" }}>
-          <FormControl size="small" sx={{ minWidth: 95 }}>
+          <FormControl sx={{ minWidth: 95 }}>
             <InputLabel>Protocol</InputLabel>
             <Select
               value={useWss ? "wss" : "ws"}

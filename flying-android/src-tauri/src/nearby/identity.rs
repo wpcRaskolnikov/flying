@@ -5,9 +5,16 @@ use uuid::{Uuid, uuid};
 pub(super) const SERVICE: Uuid = uuid!("f2000001-466c-7969-6e67-41697244726f");
 const COMPANY_ID: u16 = 0xffff;
 const IDENTITY_VERSION: u8 = 1;
-const ANDROID_NAME_VERSION: u8 = 2;
-// Legacy ADV: flags (3) + service (18) + manufacturer header (4) + version (1).
-pub(super) const MANU_NAME_BYTES: usize = 5;
+// Legacy ADV: 31 bytes minus flags (3), service (18) and manufacturer header (4).
+pub(super) const MANU_NAME_BYTES: usize = 6;
+// Local Name uses two bytes for the AD length and type.
+const LOCAL_NAME_BYTES: usize = 29;
+pub(super) const NICKNAME_BYTES: usize = if cfg!(target_os = "android") {
+    MANU_NAME_BYTES
+} else {
+    // Reserve 3 bytes for " - " and at least 14 for the hostname.
+    12
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,28 +52,25 @@ fn fnv1a(bytes: impl Iterator<Item = u8>) -> u32 {
 }
 
 fn android_payload(name: &str) -> Vec<u8> {
-    let mut data = vec![ANDROID_NAME_VERSION];
-    data.extend_from_slice(
-        name[..name.floor_char_boundary(MANU_NAME_BYTES)]
-            .trim()
-            .as_bytes(),
-    );
-    data
+    name[..name.floor_char_boundary(MANU_NAME_BYTES)]
+        .trim()
+        .as_bytes()
+        .to_vec()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn local_name(nickname: &str, host: &str) -> String {
     // LocalName replaces the scanner's identifier, so include the host here.
-    let mut name = nickname.trim().to_owned();
+    let nickname = nickname.trim();
+    let mut name = nickname[..nickname.floor_char_boundary(NICKNAME_BYTES)].to_owned();
     let host = host.trim();
-    if !host.is_empty() && !name.eq_ignore_ascii_case(host) && name.len() + 3 < 29 {
-        let end = host.floor_char_boundary(29 - name.len() - 3);
+    if !host.is_empty() && !name.eq_ignore_ascii_case(host) && name.len() + 3 < LOCAL_NAME_BYTES {
+        let end = host.floor_char_boundary(LOCAL_NAME_BYTES - name.len() - 3);
         if end > 0 {
             name.push_str(" - ");
             name.push_str(&host[..end]);
         }
     }
-    name.truncate(name.floor_char_boundary(29));
     name
 }
 
@@ -103,9 +107,7 @@ pub(super) fn peer(result: ScanResult) -> NearbyPeerDto {
             (u32::from_be_bytes([a, b, c, d]), kind)
         }
         payload => {
-            if let Some([ANDROID_NAME_VERSION, bytes @ ..]) = payload
-                && bytes.len() <= MANU_NAME_BYTES
-            {
+            if let Some(bytes) = payload.filter(|bytes| bytes.len() <= MANU_NAME_BYTES) {
                 manu_name = std::str::from_utf8(bytes)
                     .ok()
                     .map(str::trim)
@@ -174,17 +176,20 @@ mod tests {
 
     #[test]
     fn names_respect_utf8_and_legacy_packet_limits() {
-        let data = android_payload("猫ab猫");
-        assert_eq!(data.len(), 6);
-        assert_eq!(peer(report(data)).manu_name.as_deref(), Some("猫ab"));
+        let data = android_payload("小猫");
+        assert_eq!(data, "小猫".as_bytes());
+        assert_eq!(peer(report(data)).manu_name.as_deref(), Some("小猫"));
+        assert_eq!(android_payload("猫ab猫"), "猫ab".as_bytes());
+        assert!(peer(report(b"1234567".to_vec())).manu_name.is_none());
         assert_eq!(local_name("fox", "laptop"), "fox - laptop");
         assert_eq!(local_name("fox", "Fox"), "fox");
         assert!(local_name("fox", &"猫".repeat(12)).len() <= 29);
-        assert!(
-            peer(report(vec![ANDROID_NAME_VERSION, 255]))
-                .manu_name
-                .is_none()
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(
+            local_name("九八七六五四三二一", "raskolnikov-FRI-HXX"),
+            "九八七六 - raskolnikov-FR"
         );
+        assert!(peer(report(vec![255])).manu_name.is_none());
     }
 
     #[test]

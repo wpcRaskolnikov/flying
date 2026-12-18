@@ -373,8 +373,14 @@ pub async fn nearby_update_config(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
     device_name: Option<String>,
+    reset_device_name: Option<bool>,
     enabled: Option<bool>,
 ) -> Result<NearbyServiceState, String> {
+    let device_name = if reset_device_name.unwrap_or(false) {
+        Some(default_device_name())
+    } else {
+        device_name
+    };
     let mut name_changed = false;
     let mut desired_enabled = None;
 
@@ -382,8 +388,14 @@ pub async fn nearby_update_config(
         let mut cfg = state.config.lock().unwrap();
         if let Some(name) = device_name {
             let trimmed = name.trim().to_string();
-            if cfg!(target_os = "android") && trimmed.len() > identity::MANU_NAME_BYTES {
-                return Err("Android BLE nicknames must fit in 5 UTF-8 bytes".into());
+            if trimmed.len() > identity::NICKNAME_BYTES {
+                return Err(format!(
+                    "BLE nicknames must fit in {} UTF-8 bytes",
+                    identity::NICKNAME_BYTES
+                ));
+            }
+            if cfg!(target_os = "android") && trimmed.contains(char::is_control) {
+                return Err("Android BLE nicknames cannot contain control characters".into());
             }
             if !trimmed.is_empty() && trimmed != cfg.device_name {
                 save_setting(&app, KEY_DEVICE_NAME, trimmed.as_str());
@@ -1519,7 +1531,7 @@ mod tests {
     #[test]
     fn initial_nickname_fits_android_advertisement() {
         let name = default_device_name();
-        assert!(!name.is_empty() && name.len() < 6);
+        assert!(!name.is_empty() && name.len() <= identity::MANU_NAME_BYTES);
         assert_eq!(name.split_whitespace().count(), 1);
     }
 

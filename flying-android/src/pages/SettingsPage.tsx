@@ -1,33 +1,132 @@
 import { useState, useEffect } from "react";
+import { useForm } from "react-hook-form";
 import {
   Box,
-  Button,
-  FormControlLabel,
   Stack,
   Switch,
   TextField,
   Typography,
-  Alert,
   IconButton,
 } from "@mui/material";
-import { Folder as FolderIcon } from "@mui/icons-material";
+import { Folder as FolderIcon, RestartAlt as ResetIcon } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { platform } from "@tauri-apps/plugin-os";
 import { useAtom } from "jotai";
-import { portAtom } from "../store";
+import { DEFAULT_PORT, isValidPort, portAtom } from "../store";
 import { useSnackbar } from "../hooks";
 import type { NearbyServiceState, PickedEntity } from "../types";
 import UpdateSection from "./UpdateSection";
+
+const encoder = new TextEncoder();
+
+type SettingFieldProps = {
+  id: string;
+  label: string;
+  hint: string;
+  value: string;
+  disabled?: boolean;
+  numeric?: boolean;
+  validate: (value: string) => true | string;
+  resetLabel: string;
+  save: (value?: string) => Promise<string>;
+};
+
+function SettingField({
+  id, label, hint, value, disabled, numeric, validate, resetLabel, save,
+}: SettingFieldProps) {
+  const { showSnackbar } = useSnackbar();
+  const [resetting, setResetting] = useState(false);
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors, isDirty, isSubmitting },
+  } = useForm({
+    values: { draft: value },
+    mode: "onChange",
+    shouldFocusError: false,
+  });
+  const { ref, ...input } = register("draft", { validate });
+  const busy = disabled || isSubmitting || resetting;
+  const restoreDefault = async () => {
+    setResetting(true);
+    try {
+      reset({ draft: await save() });
+    } catch (error) {
+      showSnackbar(`Failed to reset ${label}: ${error}`, "error");
+    } finally {
+      setResetting(false);
+    }
+  };
+  const commit = handleSubmit(async ({ draft }) => {
+    const next = numeric ? String(Number(draft)) : draft.trim();
+    try {
+      if (next !== value) await save(next);
+      reset({ draft: next });
+    } catch (error) {
+      showSnackbar(`Failed to save ${label}: ${error}`, "error");
+    }
+  });
+
+  return (
+    <Stack spacing={0.5}>
+      <Typography component="label" htmlFor={id} variant="body2" color="text.secondary">
+        {label}{" "}
+        <Typography component="span" variant="caption" color={errors.draft ? "error" : "inherit"}>
+          ({hint})
+        </Typography>
+      </Typography>
+      <Stack
+        direction="row"
+        alignItems="flex-start"
+        gap={1}
+        onBlur={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return;
+          if (isDirty && !busy) void commit();
+        }}
+      >
+        <TextField
+          {...input}
+          inputRef={ref}
+          id={id}
+          fullWidth
+          size="small"
+          disabled={busy}
+          error={!!errors.draft}
+          helperText={errors.draft?.message}
+          slotProps={{ htmlInput: { inputMode: numeric ? "numeric" : "text", enterKeyHint: "done" } }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              (event.target as HTMLInputElement).blur();
+            }
+          }}
+        />
+        <IconButton
+          color="primary"
+          title={resetLabel}
+          aria-label={resetLabel}
+          disabled={busy}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={restoreDefault}
+        >
+          <ResetIcon />
+        </IconButton>
+      </Stack>
+    </Stack>
+  );
+}
 
 function SettingsPage() {
   const [defaultFolder, setDefaultFolder] = useState<string>("");
   const [port, setPort] = useAtom(portAtom);
   const [version, setVersion] = useState<string>("");
-  const [deviceName, setDeviceName] = useState<string>("");
+  const [deviceName, setDeviceName] = useState<string | null>(null);
   const [isAndroid] = useState(() => platform() === "android");
-  const nameTooLong = isAndroid && new TextEncoder().encode(deviceName.trim()).length > 5;
+  const nameByteLimit = isAndroid ? 6 : 12;
+
   const [nearbyEnabled, setNearbyEnabled] = useState<boolean>(true);
   const [savingNearby, setSavingNearby] = useState<boolean>(false);
   const { showSnackbar } = useSnackbar();
@@ -42,6 +141,7 @@ function SettingsPage() {
 
     try {
       const nearby = await invoke<NearbyServiceState>("nearby_get_state");
+
       setDeviceName(nearby.deviceName);
       setNearbyEnabled(nearby.enabled);
     } catch (error) {
@@ -60,21 +160,12 @@ function SettingsPage() {
     };
   }, []);
 
-  const handleSaveDeviceName = async () => {
-    const trimmed = deviceName.trim();
-    if (!trimmed || nameTooLong) return;
-    setSavingNearby(true);
-    try {
-      const updated = await invoke<NearbyServiceState>("nearby_update_config", {
-        deviceName: trimmed,
-      });
-      setDeviceName(updated.deviceName);
-      showSnackbar("Device name updated", "success");
-    } catch (error) {
-      showSnackbar(`Failed to update device name: ${error}`, "error");
-    } finally {
-      setSavingNearby(false);
-    }
+  const saveDeviceName = async (name?: string) => {
+    const updated = await invoke<NearbyServiceState>("nearby_update_config",
+      name === undefined ? { resetDeviceName: true } : { deviceName: name },
+    );
+    setDeviceName(updated.deviceName);
+    return updated.deviceName;
   };
 
   const handleToggleNearby = async (checked: boolean) => {
@@ -112,10 +203,13 @@ function SettingsPage() {
 
   return (
     <Stack spacing={2}>
-      <Typography variant="h6">Settings</Typography>
+      <Typography variant="h6" component="h1">Settings</Typography>
 
-      <Stack spacing={1}>
-        <Stack spacing={0}>
+      <Stack spacing={0.5}>
+        <Typography variant="subtitle1" component="h2">
+          File Transfer
+        </Typography>
+        <Stack spacing={0.5}>
           <Typography variant="body2" color="text.secondary">
             Default Receive Folder
           </Typography>
@@ -141,73 +235,61 @@ function SettingsPage() {
               <FolderIcon />
             </IconButton>
           </Box>
+          {isAndroid && (
+            <Typography variant="caption" color="text.secondary">
+              Android saves received files to Download regardless of this selection.
+            </Typography>
+          )}
         </Stack>
 
-        <Stack spacing={0}>
-          <Typography variant="body2" color="text.secondary">
-            Port Configuration
-          </Typography>
-          <TextField
-            fullWidth
-            placeholder="Port number (1-65535)"
-            value={port}
-            onChange={(e) => setPort(Number(e.target.value))}
-            size="small"
-            type="number"
-            slotProps={{
-              input: {
-                inputProps: { min: 1, max: 65535 },
-              },
+        <Box sx={{ pt: 1 }}>
+          <SettingField
+            id="transfer-port"
+            label="Port Configuration"
+            hint="1–65535"
+            numeric
+            value={String(port)}
+            validate={(value) =>
+              (/^\d+$/.test(value) && isValidPort(Number(value))) || "Enter a port from 1 to 65535."
+            }
+            resetLabel="Reset port"
+            save={async (value) => {
+              const next = value === undefined ? DEFAULT_PORT : Number(value);
+              if (next !== port) await setPort(next);
+              return String(next);
             }}
           />
-        </Stack>
-
-        <Stack spacing={0.5}>
-          <Typography variant="body2" color="text.secondary">
-            Nearby Device Name
-          </Typography>
-          <Box sx={{ display: "flex", gap: 1 }}>
-            <TextField
-              fullWidth
-              placeholder="Device nickname"
-              error={nameTooLong}
-              helperText={isAndroid ? "BLE nickname: up to 5 UTF-8 bytes" : undefined}
-              value={deviceName}
-              onChange={(e) => setDeviceName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  void handleSaveDeviceName();
-                }
-              }}
-              size="small"
-              disabled={savingNearby}
-            />
-            <Button
-              variant="outlined"
-              size="small"
-              disabled={savingNearby || !deviceName.trim() || nameTooLong}
-              onClick={handleSaveDeviceName}
-            >
-              Save
-            </Button>
-          </Box>
-          <FormControlLabel
-            control={
-              <Switch
-                checked={nearbyEnabled}
-                disabled={savingNearby}
-                onChange={(e) => void handleToggleNearby(e.target.checked)}
-              />
-            }
-            label="Allow Nearby Bluetooth Discovery"
-          />
-        </Stack>
+        </Box>
       </Stack>
 
-      <Alert severity="info">
-        Android: Files will be saved to the Download folder. The folder
-        selection above is used as a reference but actual files go to Download.
-      </Alert>
+      <Stack>
+        <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+          <Typography id="nearby-discovery-label" variant="subtitle1" component="h2">
+            Nearby Bluetooth Discovery
+          </Typography>
+          <Switch
+            edge="end"
+            slotProps={{ input: { "aria-labelledby": "nearby-discovery-label" } }}
+            checked={nearbyEnabled}
+            disabled={savingNearby}
+            onChange={(e) => void handleToggleNearby(e.target.checked)}
+          />
+        </Stack>
+        <SettingField
+          id="device-nickname"
+          label="Device Nickname"
+          hint={`max ${nameByteLimit} bytes`}
+          value={deviceName ?? ""}
+          disabled={savingNearby || deviceName === null}
+          validate={(value) => {
+            const name = value.trim();
+            if (!name) return "Enter a nickname.";
+            return encoder.encode(name).length <= nameByteLimit || `Use at most ${nameByteLimit} UTF-8 bytes.`;
+          }}
+          resetLabel="New nickname"
+          save={saveDeviceName}
+        />
+      </Stack>
 
       <UpdateSection version={version} />
     </Stack>
