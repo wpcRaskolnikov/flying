@@ -38,6 +38,7 @@ impl From<PluginInvokeError> for Error {
         };
         match response.code.as_deref() {
             Some("NO_ADAPTER") => Self::NoAdapter,
+            Some("DISABLED") => Self::Disabled,
             Some("UNSUPPORTED") => Self::Unsupported,
             Some("PERMISSION_DENIED") => Self::PermissionDenied,
             Some("BUSY") => Self::Busy,
@@ -54,10 +55,7 @@ impl From<simplersble::Error> for Error {
     fn from(error: simplersble::Error) -> Self {
         match error.code() {
             ErrorCode::PeripheralNotConnected => Self::Disconnected,
-            ErrorCode::GattServiceNotFound
-            | ErrorCode::GattCharacteristicNotFound
-            | ErrorCode::GattDescriptorNotFound
-            | ErrorCode::OperationNotSupported => Self::Unsupported,
+            ErrorCode::OperationNotSupported => Self::Unsupported,
             ErrorCode::WinRtAccessDenied => Self::PermissionDenied,
             ErrorCode::AdapterInUse => Self::Busy,
             _ => Self::Platform(error.to_string()),

@@ -197,6 +197,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 {
                     when (it) {
                         is NoAdapter -> invoke.reject(it.message, "NO_ADAPTER")
+                        is SecurityException -> invoke.reject(it.message, "PERMISSION_DENIED")
                         is Disconnected, is CancellationException -> invoke.reject(it.message, "DISCONNECTED")
                         is UnsupportedOperationException -> invoke.reject(it.message, "UNSUPPORTED")
                         else -> invoke.reject(it.message ?: it.toString(), "PLATFORM")
@@ -208,6 +209,20 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     private val adapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
+
+    private fun checkAdapter(invoke: Invoke): Boolean {
+        try {
+            val current = adapter
+            when {
+                current == null -> invoke.reject("No BLE adapter", "NO_ADAPTER")
+                current.state != BluetoothAdapter.STATE_ON -> invoke.reject("Bluetooth is turned off", "DISABLED")
+                else -> return true
+            }
+        } catch (error: SecurityException) {
+            invoke.reject(error.message, "PERMISSION_DENIED")
+        }
+        return false
+    }
 
     private fun nativeAdapter(): Adapter = Adapter.getAdapters().firstOrNull() ?: throw NoAdapter()
 
@@ -240,6 +255,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("BLE scan already active", "BUSY")
             return
         }
+        if (!checkAdapter(invoke)) return
         launchCommand(invoke) {
             val scanner = nativeAdapter().also { lastAdapter = it }
             val session = ScanSession(id, scanner, childScope())
@@ -310,6 +326,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("BLE peripheral already active", "BUSY")
             return
         }
+        if (!checkAdapter(invoke)) return
         launchCommand(invoke) {
             val session = ServerSession(
                 id,
@@ -354,6 +371,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun connect(invoke: Invoke) {
+        if (!checkAdapter(invoke)) return
         val args = invoke.getArgs()
         val id = args.getLong("id")
         val address = args.getString("address")

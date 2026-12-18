@@ -1,7 +1,6 @@
-use crate::task::{ActiveTask, Context};
 use crate::{
     Capabilities, Error, GattProfile, PeripheralEvent, PeripheralOptions, PermissionState, Result,
-    ScanResult,
+    ScanResult, TaskData, task::Context,
 };
 use futures_util::{Stream, StreamExt};
 use simplersble::{
@@ -131,7 +130,7 @@ impl Backend {
 
         ctx.run(
             async {
-                ctx.ready(ActiveTask::Scan)?;
+                ctx.ready(TaskData::Scan)?;
                 Self::monitor_scan(scan_events, power_events, services, tx).await;
                 Ok(())
             },
@@ -226,7 +225,7 @@ impl Peripheral {
 
         ctx.run(
             async {
-                ctx.ready(ActiveTask::Peripheral(Arc::new(peripheral)))?;
+                ctx.ready(TaskData::Peripheral(Arc::new(peripheral)))?;
                 events.await;
                 Ok(())
             },
@@ -380,7 +379,7 @@ impl Connection {
 
         ctx.run(
             async {
-                ctx.ready(ActiveTask::Connection {
+                ctx.ready(TaskData::Connection {
                     connection: Arc::new(connection),
                     mtu,
                 })?;

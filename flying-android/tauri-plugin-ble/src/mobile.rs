@@ -1,7 +1,6 @@
-use crate::task::{ActiveTask, Context};
 use crate::{
     Capabilities, GattProfile, PeripheralEvent, PeripheralOptions, PermissionState, Result,
-    ScanResult,
+    ScanResult, TaskData, task::Context,
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -160,7 +159,7 @@ impl<R: Runtime> Backend<R> {
             ctx,
             Stream::Scan(tx),
             json!({ "serviceUuids": services }),
-            |()| ActiveTask::Scan,
+            |()| TaskData::Scan,
         )
         .await
     }
@@ -180,7 +179,7 @@ impl<R: Runtime> Backend<R> {
             "manufacturerData": options.manufacturer_data.as_ref().map(|(_, d)| d),
         });
         self.execute(ctx, Stream::Peripheral(tx), args, |()| {
-            ActiveTask::Peripheral(Arc::new(Peripheral(sender(
+            TaskData::Peripheral(Arc::new(Peripheral(sender(
                 self.handle.clone(),
                 "indicate",
                 id,
@@ -204,7 +203,7 @@ impl<R: Runtime> Backend<R> {
             "indicateCharUuid": profile.indicate_char_uuid,
         });
         self.execute(ctx, Stream::Connection(tx), args, |mtu| {
-            ActiveTask::Connection {
+            TaskData::Connection {
                 connection: Arc::new(Connection(sender(self.handle.clone(), "write", id))),
                 mtu,
             }
@@ -217,7 +216,7 @@ impl<R: Runtime> Backend<R> {
         ctx: Context,
         stream: Stream,
         mut args: serde_json::Value,
-        build: impl FnOnce(V) -> ActiveTask,
+        build: impl FnOnce(V) -> TaskData,
     ) -> Result<()> {
         let id = ctx.id();
         args["id"] = json!(id);

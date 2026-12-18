@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use crate::platform;
+use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -59,4 +60,21 @@ pub enum PeripheralEvent {
     Subscribed,
     Write(Vec<u8>),
     Disconnected,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum TaskKind {
+    Scan,
+    Peripheral,
+    Connection(String),
+}
+
+#[derive(Clone)]
+pub(crate) enum TaskData {
+    Scan,
+    Peripheral(Arc<platform::Peripheral>),
+    Connection {
+        connection: Arc<platform::Connection>,
+        mtu: usize,
+    },
 }
