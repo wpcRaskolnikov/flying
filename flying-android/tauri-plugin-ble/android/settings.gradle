@@ -4,17 +4,8 @@ pluginManagement {
         gradlePluginPortal()
         google()
     }
-    resolutionStrategy {
-        eachPlugin {
-            switch (requested.id.id) {
-                case "com.android.library":
-                    useVersion("8.0.2")
-                    break
-                case "org.jetbrains.kotlin.android":
-                    useVersion("1.8.20")
-                    break
-            }
-        }
+    plugins {
+        id 'com.android.library' version '9.3.1'
     }
 }
 
@@ -28,4 +19,4 @@ dependencyResolutionManagement {
 }
 
 include ':tauri-android'
-project(':tauri-android').projectDir = new File('./.tauri/tauri-api')
+project(':tauri-android').projectDir = file('.tauri/tauri-api')
