@@ -29,18 +29,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Platform(format!("CoreWLAN worker failed: {e}")))?
 }
 
-fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
-    while !remaining.is_zero() {
-        if ctx.is_cancelled() {
-            return true;
-        }
-        let step = remaining.min(ACTIVATION_POLL_INTERVAL);
-        thread::sleep(step);
-        remaining -= step;
-    }
-    ctx.is_cancelled()
-}
-
 thread_local! {
     static LOCATION_MANAGER: Retained<CLLocationManager> = unsafe { CLLocationManager::new() };
 }
@@ -281,7 +269,7 @@ impl Session {
     }
 
     fn monitor(&self, ctx: &Context) -> Result<()> {
-        while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
+        while !ctx.sleep_or_cancel(MONITOR_INTERVAL) {
             if !self.is_active().unwrap_or(false) && !ctx.is_cancelled() {
                 return Err(Error::Lost);
             }

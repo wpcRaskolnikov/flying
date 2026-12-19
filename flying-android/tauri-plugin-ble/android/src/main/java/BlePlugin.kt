@@ -13,10 +13,10 @@ import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
-import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
@@ -38,17 +38,53 @@ import no.nordicsemi.kotlin.ble.environment.android.NativeAndroidEnvironment
 import no.nordicsemi.kotlin.ble.server.WriteResponse
 import no.nordicsemi.kotlin.ble.server.android.LocalServer
 import no.nordicsemi.kotlin.ble.server.android.native
-import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
+@InvokeArg
+open class SessionArgs {
+    var id: Long? = null
+
+    fun sessionId(): Long = requireNotNull(id) { "id is required" }
+}
+
+@InvokeArg
+class ScanArgs : SessionArgs() {
+    lateinit var serviceUuids: List<String>
+}
+
+@InvokeArg
+open class GattArgs : SessionArgs() {
+    lateinit var serviceUuid: String
+    lateinit var writeCharUuid: String
+    lateinit var indicateCharUuid: String
+}
+
+@InvokeArg
+class PeripheralArgs : GattArgs() {
+    lateinit var serviceData: Map<String, List<Int>>
+}
+
+@InvokeArg
+class ConnectArgs : GattArgs() {
+    lateinit var address: String
+}
+
+@InvokeArg
+class SendDataArgs : SessionArgs() {
+    lateinit var data: List<Int>
+}
+
+private fun List<Int>.toBleBytes(): ByteArray = ByteArray(size) { index ->
+    val value = this[index]
+    require(value in 0..255) { "BLE data values must be between 0 and 255" }
+    value.toByte()
+}
+
 private class BleError(val code: String, message: String) : Exception(message)
 private class Disconnected : Exception("BLE connection closed")
-
-private fun JSONObject.bytes(key: String) =
-    getJSONArray(key).let { ByteArray(it.length()) { i -> it.getInt(i).toByte() } }
 
 private fun ByteArray.toU8List() = map { it.toInt() and 0xff }
 
@@ -94,8 +130,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         )
     }
 
-    private abstract inner class Session(val args: JSObject) {
-        val id = args.getLong("id")
+    private abstract inner class Session(val id: Long) {
         val job = SupervisorJob(pluginScope.coroutineContext.job)
         val scope = CoroutineScope(pluginScope.coroutineContext + job)
         val cleanup: Deferred<Unit> by lazy {
@@ -185,23 +220,26 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
-    fun startScan(invoke: Invoke) = start(invoke, ScanSession(invoke.getArgs()))
+    fun startScan(invoke: Invoke) = start(invoke, ScanSession(invoke.parseArgs(ScanArgs::class.java)))
 
     @Command
-    fun startPeripheral(invoke: Invoke) = start(invoke, ServerSession(invoke.getArgs()))
+    fun startPeripheral(invoke: Invoke) = start(invoke, ServerSession(invoke.parseArgs(PeripheralArgs::class.java)))
 
     @Command
-    fun connect(invoke: Invoke) = start(invoke, ConnectionSession(invoke.getArgs()))
+    fun connect(invoke: Invoke) = start(invoke, ConnectionSession(invoke.parseArgs(ConnectArgs::class.java)))
 
     @Command
     fun sendData(invoke: Invoke) = command(invoke) {
-        val args = invoke.getArgs()
-        val session = sessions[args.getLong("id")] ?: throw Disconnected()
-        session.scope.async { session.send(args.bytes("data")) }.await()
+        val args = invoke.parseArgs(SendDataArgs::class.java)
+        val session = sessions[args.sessionId()] ?: throw Disconnected()
+        val data = args.data.toBleBytes()
+        session.scope.async { session.send(data) }.await()
     }
 
     @Command
-    fun stop(invoke: Invoke) = command(invoke) { release(invoke.getArgs().getLong("id")) }
+    fun stop(invoke: Invoke) = command(invoke) {
+        release(invoke.parseArgs(SessionArgs::class.java).sessionId())
+    }
 
     private suspend fun release(id: Long, notify: Boolean = false) {
         val session = sessions[id] ?: return
@@ -229,10 +267,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         pluginScope.cancel()
     }
 
-    private inner class ScanSession(args: JSObject) : Session(args) {
-        private val filters = args.getJSONArray("serviceUuids").let { array ->
-            List(array.length()) { Uuid.parse(array.getString(it)) }
-        }
+    private inner class ScanSession(args: ScanArgs) : Session(args.sessionId()) {
+        private val filters = args.serviceUuids.map { Uuid.parse(it) }
 
         override suspend fun start() {
             observe {
@@ -252,11 +288,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private inner class ServerSession(args: JSObject) : Session(args) {
+    private inner class ServerSession(args: PeripheralArgs) : Session(args.sessionId()) {
         private lateinit var local: LocalServer
-        private val serviceUuid = Uuid.parse(args.getString("serviceUuid"))
-        private val writeUuid = Uuid.parse(args.getString("writeCharUuid"))
-        private val indicateUuid = Uuid.parse(args.getString("indicateCharUuid"))
+        private val serviceUuid = Uuid.parse(args.serviceUuid)
+        private val writeUuid = Uuid.parse(args.writeCharUuid)
+        private val indicateUuid = Uuid.parse(args.indicateCharUuid)
+        private val serviceData = args.serviceData.map { (uuid, data) -> Uuid.parse(uuid) to data.toBleBytes() }
         private var client: String? = null
         private var subscribed = false
 
@@ -307,14 +344,14 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     synchronized(this@ServerSession) { sync() }
                 }
             }
-            val serviceData = args.getJSONObject("serviceData")
+
             observe(ready) {
                 BluetoothLeAdvertiser.Factory.native(environment).advertise(
                     connectable = true,
                     payload = AdvertisingPayload(
                         advertisingData = { ServiceUuid(serviceUuid) },
                         scanResponse = {
-                            serviceData.keys().forEach { key -> ServiceData(Uuid.parse(key), serviceData.bytes(key)) }
+                            serviceData.forEach { (uuid, data) -> ServiceData(uuid, data) }
                         },
                     ),
                 ) { ready.complete(Unit) }
@@ -335,26 +372,27 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private inner class ConnectionSession(args: JSObject) : Session(args) {
+    private inner class ConnectionSession(args: ConnectArgs) : Session(args.sessionId()) {
         private lateinit var peer: Peripheral
         private lateinit var writeChar: RemoteCharacteristic
+        private val address = args.address
+        private val serviceUuid = Uuid.parse(args.serviceUuid)
+        private val writeUuid = Uuid.parse(args.writeCharUuid)
+        private val indicateUuid = Uuid.parse(args.indicateCharUuid)
 
         override suspend fun start(): Any {
-            val address = args.getString("address")
             peer = central.getPeripheralById(address)
                 ?: throw BleError("PEER_NOT_FOUND", "BLE peripheral not found: $address")
             central.connect(peer, CentralManager.ConnectionOptions.Direct(retry = 0))
             observe { peer.state.first { it is ConnectionState.Disconnected } }
 
-            val serviceUuid = Uuid.parse(args.getString("serviceUuid"))
             val services = peer.services(listOf(serviceUuid)).first {
                 it is RemoteServices.Discovered || it is RemoteServices.Failed
             }
             if (services is RemoteServices.Failed) error("BLE service discovery failed: ${services.reason}")
             val service = (services as RemoteServices.Discovered).services.firstOrNull { it.uuid == serviceUuid }
                 ?: error("BLE service not found: $serviceUuid")
-            val writeUuid = Uuid.parse(args.getString("writeCharUuid"))
-            val indicateUuid = Uuid.parse(args.getString("indicateCharUuid"))
+
             writeChar = service.characteristics.firstOrNull { it.uuid == writeUuid }
                 ?: error("BLE write characteristic not found: $writeUuid")
             val indicateChar = service.characteristics.firstOrNull { it.uuid == indicateUuid }

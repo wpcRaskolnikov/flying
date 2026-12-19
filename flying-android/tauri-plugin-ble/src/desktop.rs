@@ -7,9 +7,9 @@ use simplersble::{
     Adapter, CharacteristicCapability, ClientEvent, ConnectionEvent, LocalCharacteristic,
     LocalCharacteristicEvent, LocalPeripheral, PowerEvent, ScanEvent, ValueChangedEvent,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::async_runtime::spawn_blocking;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use uuid::Uuid;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -53,7 +53,7 @@ fn powered_adapter(adapters: Vec<Adapter>) -> Result<Option<Adapter>> {
 
 #[derive(Clone, Default)]
 pub(crate) struct Backend {
-    adapter: Arc<Mutex<Option<Adapter>>>,
+    adapter: Arc<OnceCell<Adapter>>,
 }
 
 impl Backend {
@@ -77,22 +77,18 @@ impl Backend {
     }
 
     async fn adapter(&self) -> Result<Adapter> {
-        let cache = self.adapter.clone();
-        blocking(move || {
-            let mut cached = cache.lock().unwrap();
-            if let Some(adapter) = cached.as_ref() {
-                return Ok(adapter.clone());
-            }
-
-            let adapters = Adapter::get_adapters()?;
-            if adapters.is_empty() {
-                return Err(Error::NoAdapter);
-            }
-            let adapter = powered_adapter(adapters)?.ok_or(Error::Disabled)?;
-            *cached = Some(adapter.clone());
-            Ok(adapter)
-        })
-        .await
+        self.adapter
+            .get_or_try_init(|| {
+                blocking(|| {
+                    let adapters = Adapter::get_adapters()?;
+                    if adapters.is_empty() {
+                        return Err(Error::NoAdapter);
+                    }
+                    powered_adapter(adapters)?.ok_or(Error::Disabled)
+                })
+            })
+            .await
+            .cloned()
     }
 
     pub(crate) async fn start_peripheral(

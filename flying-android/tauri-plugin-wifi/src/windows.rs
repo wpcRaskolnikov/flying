@@ -1,7 +1,7 @@
 use crate::{
     Capabilities, Context, Credentials, Error, PermissionState, Request, Result, SessionData,
 };
-use std::{net::Ipv4Addr, ptr, slice, sync::Arc, thread, time::Duration};
+use std::{net::Ipv4Addr, ptr, slice, sync::Arc, time::Duration};
 use windows::{
     Devices::WiFi::{WiFiAccessStatus, WiFiAdapter},
     Devices::WiFiDirect::{
@@ -129,18 +129,6 @@ impl Connection {
         })
         .await
     }
-}
-
-fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
-    while !remaining.is_zero() {
-        if ctx.is_cancelled() {
-            return true;
-        }
-        let step = remaining.min(ACTIVATION_POLL_INTERVAL);
-        thread::sleep(step);
-        remaining -= step;
-    }
-    ctx.is_cancelled()
 }
 
 fn win32_result(code: u32, operation: &str) -> Result<()> {
@@ -369,7 +357,7 @@ impl Session {
             if self.is_active()? {
                 return Ok(());
             }
-            thread::sleep(ACTIVATION_POLL_INTERVAL);
+            ctx.sleep_or_cancel(ACTIVATION_POLL_INTERVAL);
         }
     }
 
@@ -389,7 +377,7 @@ impl Session {
     }
 
     fn monitor(&self, ctx: &Context) -> Result<()> {
-        while !sleep_or_cancel(ctx, MONITOR_INTERVAL) {
+        while !ctx.sleep_or_cancel(MONITOR_INTERVAL) {
             if !self.is_active().unwrap_or(false) && !ctx.is_cancelled() {
                 return Err(Error::Lost);
             }

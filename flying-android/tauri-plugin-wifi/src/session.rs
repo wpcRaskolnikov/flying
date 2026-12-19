@@ -277,6 +277,14 @@ impl Context {
         Ok(())
     }
 
+    // Only call from a spawn_blocking worker with an active Tokio time driver.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(crate) fn sleep_or_cancel(&self, duration: Duration) -> bool {
+        let _ = tokio::runtime::Handle::current()
+            .block_on(async { self.run_until_cancelled(tokio::time::sleep(duration)).await });
+        self.is_cancelled()
+    }
+
     pub(crate) async fn run_until_cancelled<T>(
         &self,
         operation: impl Future<Output = T>,

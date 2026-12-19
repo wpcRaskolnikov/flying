@@ -16,12 +16,25 @@ import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.net.Inet4Address
+
+@InvokeArg
+open class SessionArgs {
+    lateinit var id: String
+    fun sessionId(): ULong = id.toULong()
+}
+
+@InvokeArg
+class ConnectArgs : SessionArgs() {
+    lateinit var ssid: String
+    lateinit var password: String
+}
 
 private const val WIFI_PERMISSION = "nearby"
 private const val START_TIMEOUT_MS = 60_000L
@@ -134,7 +147,7 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun waitForEnd(invoke: Invoke) {
-        val id = invoke.getArgs().getString("id").toULong()
+        val id = invoke.parseArgs(SessionArgs::class.java).sessionId()
         activity.runOnUiThread {
             val session = findSession(id)
             when {
@@ -152,7 +165,7 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun closeSession(invoke: Invoke) {
-        val id = invoke.getArgs().getString("id").toULong()
+        val id = invoke.parseArgs(SessionArgs::class.java).sessionId()
         activity.runOnUiThread {
             val session = findSession(id)
             if (session == null || finish(session, "CANCELLED", "Wi-Fi session closed")) {
@@ -165,8 +178,10 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun connect(invoke: Invoke) {
-        val args = invoke.getArgs()
-        val id = args.getString("id").toULong()
+        val args = invoke.parseArgs(ConnectArgs::class.java)
+        val id = args.sessionId()
+        val ssid = args.ssid
+        val password = args.password
 
         activity.runOnUiThread {
             if (!checkPrerequisites(invoke)) return@runOnUiThread
@@ -180,8 +195,8 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
             connection = current
             try {
                 val specifier = WifiNetworkSpecifier.Builder()
-                    .setSsid(args.getString("ssid"))
-                    .setWpa2Passphrase(args.getString("password"))
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(password)
                     .build()
                 val request = NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -205,7 +220,7 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun gatewayIp(invoke: Invoke) {
-        val id = invoke.getArgs().getString("id").toULong()
+        val id = invoke.parseArgs(SessionArgs::class.java).sessionId()
         activity.runOnUiThread {
             val current = connection
             if (current == null || current.id != id) {
@@ -251,7 +266,7 @@ class WifiPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun hotspot(invoke: Invoke) {
-        val id = invoke.getArgs().getString("id").toULong()
+        val id = invoke.parseArgs(SessionArgs::class.java).sessionId()
         activity.runOnUiThread {
             if (!checkPrerequisites(invoke)) return@runOnUiThread
             if (hotspot != null) return@runOnUiThread invoke.reject("Hotspot already active", "BUSY")
