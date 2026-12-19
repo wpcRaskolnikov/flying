@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "flying-android"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
