@@ -85,6 +85,45 @@ jobs:
           ndk-version: r29
           link-to-sdk: true
 
+      # android-fs 24.2.2 still uses kotlinOptions.jvmTarget, which Kotlin 2.4 rejects.
+      - name: Patch android-fs Kotlin compiler options
+        if: matrix.mobile == 'android'
+        working-directory: ./flying-android
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--format-version", "1",
+              "--filter-platform", "aarch64-linux-android",
+              "--manifest-path", "src-tauri/Cargo.toml",
+          ], text=True))
+          packages = [p for p in metadata["packages"] if p["name"] == "tauri-plugin-android-fs"]
+          if len(packages) != 1:
+              raise SystemExit("Expected exactly one tauri-plugin-android-fs dependency")
+
+          build_file = Path(packages[0]["manifest_path"]).parent / "android/build.gradle.kts"
+          source = build_file.read_text()
+          old = '    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n'
+          compiler_options = (
+              "kotlin {\n"
+              "    compilerOptions {\n"
+              "        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)\n"
+              "    }\n"
+              "}\n"
+          )
+          if source.count(old) == 1:
+              build_file.write_text(source.replace(old, "", 1).rstrip() + "\n\n" + compiler_options)
+              print(f"Patched {build_file}")
+          elif "kotlinOptions" not in source and compiler_options in source:
+              print(f"Already patched: {build_file}")
+          else:
+              raise SystemExit(f"Unexpected Gradle configuration; review the android-fs workaround: {build_file}")
+          PY
+
       - name: setup Android signing
         if: matrix.mobile == 'android'
         run: |
