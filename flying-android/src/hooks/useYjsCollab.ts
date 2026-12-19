@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { yCollab } from "y-codemirror.next";
-import * as Y from "yjs";
+import { Doc, UndoManager, type Text as YText } from "yjs";
 import { WebsocketProvider } from "y-websocket";
 import { useSnackbar } from "./useSnackbar";
 
@@ -37,7 +37,7 @@ export type ConnectionStatus =
 export function useYjsCollab(session: SessionConfig | null) {
   const { showSnackbar } = useSnackbar();
 
-  const [text, setText] = useState<Y.Text | null>(null);
+  const [text, setText] = useState<YText | null>(null);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [collabExt, setCollabExt] = useState<ReturnType<typeof yCollab> | null>(
@@ -56,9 +56,9 @@ export function useYjsCollab(session: SessionConfig | null) {
 
     if (!serverUrl || !room || !name) return;
 
-    const ydoc = new Y.Doc();
+    const ydoc = new Doc();
     const ytext = ydoc.getText("codemirror");
-    const undoManager = new Y.UndoManager(ytext);
+    const undoManager = new UndoManager(ytext);
 
     const uc = pickColor();
     const provider = new WebsocketProvider(serverUrl, room, ydoc);

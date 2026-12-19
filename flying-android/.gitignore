@@ -32,4 +32,4 @@ dist-ssr
 .pnp.*
 *.gz
 *.md
-!/tauri-plugin-wifi/README.md
+!/plugins/tauri-plugin-wifi/README.md

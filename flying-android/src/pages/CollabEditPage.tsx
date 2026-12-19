@@ -32,7 +32,7 @@ import {
 } from "@mui/icons-material";
 import { useCodeMirror } from "@uiw/react-codemirror";
 import type { Extension } from "@codemirror/state";
-import type * as Y from "yjs";
+import type { Text as YText } from "yjs";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "@tauri-apps/api/core";
 import { useSnackbar, useYjsCollab, useInputHistory } from "../hooks";
@@ -41,7 +41,7 @@ import { predicates, objects } from "friendly-words";
 
 const DEFAULT_PORT = 18080;
 
-function CollabEditor({ text, extensions }: { text: Y.Text; extensions: Extension[] }) {
+function CollabEditor({ text, extensions }: { text: YText; extensions: Extension[] }) {
   const { setContainer } = useCodeMirror({
     extensions,
     height: "100%",

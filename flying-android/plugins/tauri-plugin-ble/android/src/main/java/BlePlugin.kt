@@ -18,9 +18,24 @@ import app.tauri.annotation.Permission
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import no.nordicsemi.kotlin.ble.advertiser.android.AdvertisingPayload
 import no.nordicsemi.kotlin.ble.advertiser.android.BluetoothLeAdvertiser
 import no.nordicsemi.kotlin.ble.advertiser.android.native
@@ -40,23 +55,23 @@ import no.nordicsemi.kotlin.ble.server.android.LocalServer
 import no.nordicsemi.kotlin.ble.server.android.native
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
-import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-@InvokeArg
-open class SessionArgs {
-    var id: Long? = null
+private const val TAG = "BlePlugin"
 
-    fun sessionId(): Long = requireNotNull(id) { "id is required" }
+@InvokeArg
+open class TaskArgs {
+    var id: Long? = null
+    fun taskId(): Long = requireNotNull(id) { "id is required" }
 }
 
 @InvokeArg
-class ScanArgs : SessionArgs() {
+class ScanArgs : TaskArgs() {
     lateinit var serviceUuids: List<String>
 }
 
 @InvokeArg
-open class GattArgs : SessionArgs() {
+open class GattArgs : TaskArgs() {
     lateinit var serviceUuid: String
     lateinit var writeCharUuid: String
     lateinit var indicateCharUuid: String
@@ -64,7 +79,7 @@ open class GattArgs : SessionArgs() {
 
 @InvokeArg
 class PeripheralArgs : GattArgs() {
-    lateinit var serviceData: Map<String, List<Int>>
+    lateinit var serviceData: Map<String, ByteArray>
 }
 
 @InvokeArg
@@ -73,22 +88,16 @@ class ConnectArgs : GattArgs() {
 }
 
 @InvokeArg
-class SendDataArgs : SessionArgs() {
-    lateinit var data: List<Int>
+class SendDataArgs : TaskArgs() {
+    lateinit var data: ByteArray
 }
 
-private fun List<Int>.toBleBytes(): ByteArray = ByteArray(size) { index ->
-    val value = this[index]
-    require(value in 0..255) { "BLE data values must be between 0 and 255" }
-    value.toByte()
-}
+private fun ByteArray.toU8Array(): IntArray =
+    IntArray(size) { index -> this[index].toUByte().toInt() }
 
 private class BleError(val code: String, message: String) : Exception(message)
 private class Disconnected : Exception("BLE connection closed")
 
-private fun ByteArray.toU8List() = map { it.toInt() and 0xff }
-
-@OptIn(ExperimentalUuidApi::class)
 @TauriPlugin(
     permissions = [
         Permission(
@@ -104,35 +113,37 @@ private fun ByteArray.toU8List() = map { it.toInt() and 0xff }
 class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val context = activity.applicationContext
     private val pluginScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val sessions = ConcurrentHashMap<Long, Session>()
     private val environment by lazy {
         NativeAndroidEnvironment.getInstance(context, isNeverForLocationFlagSet = true)
     }
-    private val centralManager = lazy { CentralManager.Factory.native(environment, pluginScope) }
-    private val central by centralManager
+    private val central = lazy { CentralManager.Factory.native(environment, pluginScope) }
 
-    private val receiver = object : BroadcastReceiver() {
+    private val tasks = ConcurrentHashMap<Long, Task>()
+
+    private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
-                intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON
-            ) {
-                pluginScope.launch { resetAll(notify = true) }
-            }
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+
+            if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_OFF) return
+
+            val taskIds = tasks.keys.toMutableList()
+            if (taskIds.isNotEmpty()) pluginScope.launch { releaseTasks(notify = true, taskIds = taskIds) }
         }
     }
 
     init {
         ContextCompat.registerReceiver(
             context,
-            receiver,
+            stateReceiver,
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_EXPORTED
         )
     }
 
-    private abstract inner class Session(val id: Long) {
+    private abstract inner class Task(val id: Long) {
         val job = SupervisorJob(pluginScope.coroutineContext.job)
         val scope = CoroutineScope(pluginScope.coroutineContext + job)
+
         val cleanup: Deferred<Unit> by lazy {
             pluginScope.async {
                 withContext(NonCancellable) {
@@ -140,18 +151,21 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                         job.cancelAndJoin()
                         stop()
                     } finally {
-                        sessions.remove(id, this@Session)
+                        tasks.remove(id, this@Task)
                     }
                 }
             }
         }
 
         fun emit(event: Any) = triggerObject("ble", mapOf("id" to id, "event" to event))
-        fun ended() {
-            emit("stopped")
+
+        private fun requestStop() {
+            pluginScope.launch { releaseTasks(notify = true, taskIds = listOf(id)) }
             scope.cancel()
         }
 
+        // Normal completion means closure. Startup failures go to ready for start() to clean up;
+        // other failures request task shutdown. Cancellation propagates normally.
         fun observe(ready: CompletableDeferred<Unit>? = null, block: suspend () -> Unit) {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
@@ -161,9 +175,10 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                     ready?.cancel(error)
                     throw error
                 } catch (error: Exception) {
-                    if (ready?.completeExceptionally(error) != true) {
-                        if (error !is Disconnected) Log.w("BlePlugin", "BLE session $id stopped", error)
-                        ended()
+                    val reportedToStartup = ready?.completeExceptionally(error) == true
+                    if (!reportedToStartup) {
+                        if (error !is Disconnected) Log.w(TAG, "BLE task $id stopped", error)
+                        requestStop()
                     }
                 }
             }
@@ -195,119 +210,140 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val adapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
 
-
     @Command
     fun capabilities(invoke: Invoke) = command(invoke) {
         val current = adapter
         if (current != null && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED
         ) throw SecurityException("Bluetooth access denied")
+
         mapOf("hasAdapter" to (current != null), "enabled" to (current?.state == BluetoothAdapter.STATE_ON))
     }
 
-    private fun start(invoke: Invoke, session: Session) {
-        // Register before dispatch so cancellation during startup can find the session.
-        sessions[session.id] = session
+    private fun start(invoke: Invoke, task: Task) {
+        // Register before dispatch so cancellation during startup can find the task.
+        tasks[task.id] = task
         command(invoke) {
-            session.scope.async {
-                val current = adapter ?: throw BleError("NO_ADAPTER", "No BLE adapter")
-                if (current.state != BluetoothAdapter.STATE_ON) {
-                    throw BleError("DISABLED", "Bluetooth is turned off")
+            try {
+                task.scope.async {
+                    val current = adapter ?: throw BleError("NO_ADAPTER", "No BLE adapter")
+                    if (current.state != BluetoothAdapter.STATE_ON) {
+                        throw BleError("DISABLED", "Bluetooth is turned off")
+                    }
+                    task.start()
+                }.await()
+            } catch (error: Exception) {
+                try {
+                    // Cleanup joins the task job, so wait outside the task's own scope.
+                    withContext(NonCancellable) {
+                        task.cleanup.await()
+                    }
+                } catch (cleanupError: Exception) {
+                    Log.w(TAG, "BLE cleanup failed after startup failure for ${task.id}", cleanupError)
                 }
-                session.start()
-            }.await()
+                throw error
+            }
         }
     }
 
     @Command
-    fun startScan(invoke: Invoke) = start(invoke, ScanSession(invoke.parseArgs(ScanArgs::class.java)))
+    fun startScan(invoke: Invoke) = start(invoke, ScanTask(invoke.parseArgs(ScanArgs::class.java)))
 
     @Command
-    fun startPeripheral(invoke: Invoke) = start(invoke, ServerSession(invoke.parseArgs(PeripheralArgs::class.java)))
+    fun startPeripheral(invoke: Invoke) = start(invoke, PeripheralTask(invoke.parseArgs(PeripheralArgs::class.java)))
 
     @Command
-    fun connect(invoke: Invoke) = start(invoke, ConnectionSession(invoke.parseArgs(ConnectArgs::class.java)))
+    fun connect(invoke: Invoke) = start(invoke, ConnectionTask(invoke.parseArgs(ConnectArgs::class.java)))
 
     @Command
     fun sendData(invoke: Invoke) = command(invoke) {
         val args = invoke.parseArgs(SendDataArgs::class.java)
-        val session = sessions[args.sessionId()] ?: throw Disconnected()
-        val data = args.data.toBleBytes()
-        session.scope.async { session.send(data) }.await()
+        val task = tasks[args.taskId()] ?: throw Disconnected()
+        task.scope.async { task.send(args.data) }.await()
     }
 
     @Command
     fun stop(invoke: Invoke) = command(invoke) {
-        release(invoke.parseArgs(SessionArgs::class.java).sessionId())
+        release(invoke.parseArgs(TaskArgs::class.java).taskId())
     }
 
     private suspend fun release(id: Long, notify: Boolean = false) {
-        val session = sessions[id] ?: return
-        if (notify) session.emit("stopped")
-        session.cleanup.await()
+        val task = tasks[id] ?: return
+        try {
+            if (notify) task.emit("stopped")
+        } finally {
+            task.cleanup.await()
+        }
     }
 
-    private suspend fun resetAll(notify: Boolean) {
-        for (id in sessions.keys.toList()) {
+    private suspend fun releaseTasks(notify: Boolean, taskIds: List<Long> = tasks.keys.toMutableList()) {
+        for (id in taskIds) {
             try {
                 release(id, notify)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                Log.w("BlePlugin", "BLE cleanup failed for $id", error)
+                Log.w(TAG, "BLE cleanup failed for $id", error)
             }
         }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
         if (activity !== this.activity) return
-        runCatching { context.unregisterReceiver(receiver) }
-        runBlocking { withTimeoutOrNull(2_000) { resetAll(notify = false) } }
-        if (centralManager.isInitialized()) central.close()
+        runCatching { context.unregisterReceiver(stateReceiver) }
+        runBlocking {
+            withTimeoutOrNull(timeMillis = 2_000) {
+                releaseTasks(notify = false)
+            }
+        }
+        if (central.isInitialized()) central.value.close()
         pluginScope.cancel()
     }
 
-    private inner class ScanSession(args: ScanArgs) : Session(args.sessionId()) {
+    private inner class ScanTask(args: ScanArgs) : Task(args.taskId()) {
         private val filters = args.serviceUuids.map { Uuid.parse(it) }
 
         override suspend fun start() {
             observe {
-                central.scan(timeout = Duration.INFINITE) {
+                central.value.scan(timeout = Duration.INFINITE) {
                     if (filters.isNotEmpty()) Any { filters.forEach { ServiceUuid(it) } }
                 }.collect { result ->
                     val ad = result.advertisingData
-                    emit(mapOf("scan" to mapOf(
+                    val payload = mapOf(
                         "address" to result.peripheral.identifier,
                         "name" to (ad.name ?: result.peripheral.name),
                         "rssi" to result.rssi,
                         "serviceUuids" to ad.serviceUuids.map { it.toString() },
-                        "serviceData" to ad.serviceData.mapKeys { it.key.toString() }.mapValues { it.value.toU8List() }
-                    )))
+                        "serviceData" to ad.serviceData.associate { (uuid, data) ->
+                            uuid.toString() to data.toU8Array()
+                        },
+                    )
+                    emit(mapOf("scan" to payload))
                 }
             }
         }
     }
 
-    private inner class ServerSession(args: PeripheralArgs) : Session(args.sessionId()) {
+    private inner class PeripheralTask(args: PeripheralArgs) : Task(args.taskId()) {
         private lateinit var local: LocalServer
         private val serviceUuid = Uuid.parse(args.serviceUuid)
         private val writeUuid = Uuid.parse(args.writeCharUuid)
         private val indicateUuid = Uuid.parse(args.indicateCharUuid)
-        private val serviceData = args.serviceData.map { (uuid, data) -> Uuid.parse(uuid) to data.toBleBytes() }
-        private var client: String? = null
+        private val serviceData = args.serviceData.map { (uuid, data) -> Uuid.parse(uuid) to data }
+        private var clientAddress: String? = null
         private var subscribed = false
 
         private fun peripheral(event: Any) = emit(mapOf("peripheral" to event))
 
-        private fun syncClient(address: String?, didSubscribe: Boolean) {
-            if (client != address) {
-                if (client != null) peripheral("disconnected")
-                client = address
+        private fun syncClient(address: String?, isSubscribed: Boolean) {
+            if (clientAddress != address) {
+                if (clientAddress != null) peripheral("disconnected")
+                clientAddress = address
                 subscribed = false
                 if (address != null) peripheral("connected")
             }
-            if (didSubscribe && !subscribed) peripheral("subscribed")
-            subscribed = didSubscribe
+            if (isSubscribed && !subscribed) peripheral("subscribed")
+            subscribed = isSubscribed
         }
 
         override suspend fun start() {
@@ -328,12 +364,12 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                 syncClient(connected, tx.subscribers.value.any { it.identifier == connected })
             }
             rx.onWrite {
-                synchronized(this@ServerSession) {
+                synchronized(this@PeripheralTask) {
                     sync()
-                    if (!responseNeeded || client.identifier != this@ServerSession.client) {
+                    if (!responseNeeded || client.identifier != clientAddress) {
                         WriteResponse.Failure(OperationStatus.WriteNotPermitted)
                     } else {
-                        peripheral(mapOf("write" to value.toU8List()))
+                        peripheral(mapOf("write" to value.toU8Array()))
                         WriteResponse.Success
                     }
                 }
@@ -341,7 +377,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             observe {
                 combine(local.connectedClients, tx.subscribers) { clients, _ -> clients }.collect {
                     if (it.size > 1) throw Disconnected()
-                    synchronized(this@ServerSession) { sync() }
+                    synchronized(this@PeripheralTask) { sync() }
                 }
             }
 
@@ -360,7 +396,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         override suspend fun send(data: ByteArray) {
-            val address = synchronized(this) { client } ?: throw Disconnected()
+            val address = synchronized(this) { clientAddress } ?: throw Disconnected()
             val tx = local.services(address).value.singleOrNull()?.characteristics
                 ?.firstOrNull { it.uuid == indicateUuid } ?: throw Disconnected()
             if (tx.subscribers.value.isEmpty()) throw Disconnected()
@@ -372,7 +408,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    private inner class ConnectionSession(args: ConnectArgs) : Session(args.sessionId()) {
+    private inner class ConnectionTask(args: ConnectArgs) : Task(args.taskId()) {
         private lateinit var peer: Peripheral
         private lateinit var writeChar: RemoteCharacteristic
         private val address = args.address
@@ -381,9 +417,10 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         private val indicateUuid = Uuid.parse(args.indicateCharUuid)
 
         override suspend fun start(): Any {
-            peer = central.getPeripheralById(address)
+            val manager = central.value
+            peer = manager.getPeripheralById(address)
                 ?: throw BleError("PEER_NOT_FOUND", "BLE peripheral not found: $address")
-            central.connect(peer, CentralManager.ConnectionOptions.Direct(retry = 0))
+            manager.connect(peer, CentralManager.ConnectionOptions.Direct(retry = 0))
             observe { peer.state.first { it is ConnectionState.Disconnected } }
 
             val services = peer.services(listOf(serviceUuid)).first {
@@ -400,7 +437,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             val ready = CompletableDeferred<Unit>()
             observe(ready) {
                 indicateChar.subscribe { ready.complete(Unit) }.collect {
-                    emit(mapOf("indication" to it.toU8List()))
+                    emit(mapOf("indication" to it.toU8Array()))
                 }
             }
             ready.await()
