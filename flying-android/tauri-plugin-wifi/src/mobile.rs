@@ -75,6 +75,7 @@ impl<R: Runtime> Backend<R> {
             .map(Self)
             .map_err(Into::into)
     }
+
     pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
         self.0
             .run_mobile_plugin_async("capabilities", ())
@@ -135,9 +136,7 @@ impl<R: Runtime> Backend<R> {
     }
 
     pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        ctx.check_cancelled()?;
 
         let id = ctx.id();
         let result = async {

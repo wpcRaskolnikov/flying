@@ -157,7 +157,7 @@ pub(super) async fn connect<T>(
             result = exchange(channel) => result,
         }
     };
-    let _ = link.disconnect().await;
+    let _ = link.stop().await;
     result
 }
 

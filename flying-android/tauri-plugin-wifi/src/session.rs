@@ -270,6 +270,13 @@ impl Context {
         self.cancel.is_cancelled()
     }
 
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run_until_cancelled<T>(
         &self,
         operation: impl Future<Output = T>,

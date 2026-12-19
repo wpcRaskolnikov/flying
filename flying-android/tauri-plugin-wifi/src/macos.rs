@@ -29,14 +29,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Platform(format!("CoreWLAN worker failed: {e}")))?
 }
 
-fn check_cancelled(ctx: &Context) -> Result<()> {
-    if ctx.is_cancelled() {
-        Err(Error::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-
 fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
     while !remaining.is_zero() {
         if ctx.is_cancelled() {
@@ -253,9 +245,9 @@ impl Drop for Session {
 
 impl Session {
     fn run(ctx: &Context, credentials: Credentials) -> Result<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let session = Self::connect(ctx, credentials)?;
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         if !session.is_active()? {
             return Err(Error::Lost);
         }
@@ -273,7 +265,7 @@ impl Session {
         if wlan.current()? != previous_ssid {
             return Err(Error::Busy);
         }
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
 
         let session = Self {
             wlan,

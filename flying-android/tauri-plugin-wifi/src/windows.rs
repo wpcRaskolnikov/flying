@@ -131,14 +131,6 @@ impl Connection {
     }
 }
 
-fn check_cancelled(ctx: &Context) -> Result<()> {
-    if ctx.is_cancelled() {
-        Err(Error::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-
 fn sleep_or_cancel(ctx: &Context, mut remaining: Duration) -> bool {
     while !remaining.is_zero() {
         if ctx.is_cancelled() {
@@ -290,13 +282,13 @@ impl Drop for Session {
 
 impl Session {
     fn run(ctx: &Context, request: Request) -> Result<()> {
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         let (session, data) = match request {
             Request::Connect(credentials) => Self::connect(ctx, credentials)?,
             Request::Hotspot => Self::hotspot(ctx)?,
         };
         session.wait_ready(ctx)?;
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         ctx.ready(data)?;
         session.monitor(ctx)
     }
@@ -333,7 +325,7 @@ impl Session {
             profile_name: format!("wifi-{}", uuid::Uuid::new_v4().simple()),
         });
         let xml = temporary_profile(&connection.profile_name, &connection.ssid, &password);
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         wlan.connect(&guid, wlan_connection_mode_temporary_profile, &xml)?;
         let session = Self::Station {
             wlan,
@@ -364,7 +356,7 @@ impl Session {
         credential.SetPassword(&HSTRING::from(&credentials.password))?;
         legacy.SetPassphrase(&credential)?;
 
-        check_cancelled(ctx)?;
+        ctx.check_cancelled()?;
         // Keep the cleanup guard alive even if Start fails.
         let session = Self::AccessPoint(publisher.clone());
         publisher.Start()?;
@@ -373,7 +365,7 @@ impl Session {
 
     fn wait_ready(&self, ctx: &Context) -> Result<()> {
         loop {
-            check_cancelled(ctx)?;
+            ctx.check_cancelled()?;
             if self.is_active()? {
                 return Ok(());
             }

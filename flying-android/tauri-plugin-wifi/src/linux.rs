@@ -149,9 +149,7 @@ impl Backend {
     }
 
     pub(crate) async fn run(&self, ctx: Context, request: Request) -> Result<()> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        ctx.check_cancelled()?;
 
         let mut session = ctx
             .run_until_cancelled(Session::prepare(&request))

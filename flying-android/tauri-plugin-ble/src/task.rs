@@ -34,6 +34,7 @@ impl Task {
                 return Err(Error::Disconnected);
             }
         };
+
         if tx.send(data.clone()).is_err() {
             self.cancel.cancel();
             return Err(Error::Disconnected);
@@ -59,33 +60,6 @@ impl TaskManager {
         })
     }
 
-    fn reserve(self: &Arc<Self>, kind: TaskKind) -> Result<(Context, oneshot::Receiver<TaskData>)> {
-        let mut tasks = self.tasks.lock().unwrap();
-        let tasks = tasks.as_mut().ok_or(Error::Disconnected)?;
-        if tasks.contains_key(&kind) {
-            return Err(Error::Busy);
-        }
-        let id = NEXT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Error::Platform("BLE task IDs exhausted".into()))?;
-        let (ready, started) = oneshot::channel();
-        let cancel = CancellationToken::new();
-        tasks.insert(
-            kind,
-            Task {
-                id,
-                phase: Phase::Starting(ready),
-                cancel: cancel.clone(),
-            },
-        );
-        let ctx = Context {
-            id,
-            tasks: self.clone(),
-            cancel,
-        };
-        Ok((ctx, started))
-    }
-
     pub(crate) async fn start<F>(
         self: &Arc<Self>,
         kind: TaskKind,
@@ -94,10 +68,36 @@ impl TaskManager {
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
-        let (ctx, started) = self.reserve(kind)?;
-        let id = ctx.id;
+        let (id, started, cancel) = {
+            let mut tasks = self.tasks.lock().unwrap();
+            let tasks = tasks.as_mut().ok_or(Error::Disconnected)?;
+            if tasks.contains_key(&kind) {
+                return Err(Error::Busy);
+            }
+
+            let id = NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| Error::Platform("BLE task IDs exhausted".into()))?;
+            let (ready, started) = oneshot::channel();
+            let cancel = CancellationToken::new();
+            tasks.insert(
+                kind,
+                Task {
+                    id,
+                    phase: Phase::Starting(ready),
+                    cancel: cancel.clone(),
+                },
+            );
+            (id, started, cancel)
+        };
+
+        let ctx = Context {
+            id,
+            tasks: self.clone(),
+            cancel,
+        };
         let handle = spawn(async move { run(ctx).await });
-        // Dropping the start future also drops the lease and requests cancellation.
+
         let lease = TaskLease {
             id,
             manager: self.clone(),
@@ -149,7 +149,6 @@ impl TaskManager {
         }
     }
 
-    // Permanently close registration before waking workers. Cleanup runs asynchronously.
     pub(crate) fn shutdown(&self) {
         let tasks = self.tasks.lock().unwrap().take();
         if let Some(tasks) = tasks {
@@ -213,6 +212,11 @@ pub(crate) struct TaskLease {
     manager: Arc<TaskManager>,
     handle: JoinHandle<Result<()>>,
 }
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        self.manager.release(self.id);
+    }
+}
 
 impl TaskLease {
     async fn close(mut self) -> Result<()> {
@@ -220,12 +224,6 @@ impl TaskLease {
         (&mut self.handle)
             .await
             .map_err(|e| Error::Platform(e.to_string()))?
-    }
-}
-
-impl Drop for TaskLease {
-    fn drop(&mut self) {
-        self.manager.release(self.id);
     }
 }
 
@@ -304,7 +302,7 @@ impl BleConnection {
         self.rx.recv().await
     }
 
-    pub async fn disconnect(self) -> Result<()> {
+    pub async fn stop(self) -> Result<()> {
         self.lease.close().await
     }
 }
