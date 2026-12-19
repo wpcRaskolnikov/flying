@@ -1,17 +1,21 @@
 import java.io.File
+import javax.inject.Inject
 import org.apache.tools.ant.taskdefs.condition.Os
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.logging.LogLevel
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 
-open class BuildTask : DefaultTask() {
-    @Input
+abstract class BuildTask : DefaultTask() {
+    @get:Inject
+    protected abstract val execOperations: ExecOperations
+    @get:Input
     var rootDirRel: String? = null
-    @Input
+    @get:Input
     var target: String? = null
-    @Input
+    @get:Input
     var release: Boolean? = null
 
     @TaskAction
@@ -50,7 +54,7 @@ open class BuildTask : DefaultTask() {
         val release = release ?: throw GradleException("release cannot be null")
         val args = listOf("tauri", "android", "android-studio-script");
 
-        project.exec {
+        execOperations.exec {
             workingDir(File(project.projectDir, rootDirRel))
             executable(executable)
             args(args)
