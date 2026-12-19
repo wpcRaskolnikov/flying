@@ -314,7 +314,7 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
                         "name" to (ad.name ?: result.peripheral.name),
                         "rssi" to result.rssi,
                         "serviceUuids" to ad.serviceUuids.map { it.toString() },
-                        "serviceData" to ad.serviceData.associate { (uuid, data) ->
+                        "serviceData" to ad.serviceData.entries.associate { (uuid, data) ->
                             uuid.toString() to data.toU8Array()
                         },
                     )
