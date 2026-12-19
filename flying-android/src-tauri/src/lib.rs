@@ -3,7 +3,7 @@ mod discovery;
 mod file_picker;
 mod hotspot;
 mod nearby;
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 mod nearby_service;
 mod receiver;
 mod room_manager;

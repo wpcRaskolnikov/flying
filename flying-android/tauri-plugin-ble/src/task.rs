@@ -276,7 +276,7 @@ impl BlePeripheral {
 pub struct BleConnection {
     pub(crate) lease: TaskLease,
     pub(crate) rx: mpsc::Receiver<Vec<u8>>,
-    pub(crate) writable_bytes: usize,
+    pub(crate) mtu: u16,
 }
 
 impl BleConnection {
@@ -291,8 +291,13 @@ impl BleConnection {
         connection.write(data).await
     }
 
-    pub fn writable_bytes(&self) -> usize {
-        self.writable_bytes
+    /// ATT MTU including the eader, estimated on platforms such as macOS.
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    pub fn max_write_value_length(&self) -> usize {
+        usize::from(self.mtu - 3).min(512)
     }
 
     pub async fn recv(&mut self) -> Option<Vec<u8>> {

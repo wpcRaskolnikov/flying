@@ -4,7 +4,7 @@ use crate::{
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -17,18 +17,24 @@ use tauri::{
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-const PLUGIN_IDENTIFIER: &str = "com.plugin.ble";
-
 #[derive(Deserialize)]
 struct PermissionResponse {
     bluetooth: PermissionState,
 }
 
-type Streams = Mutex<HashMap<u64, Route>>;
+#[derive(Deserialize)]
+struct Event {
+    id: u64,
+    event: Payload,
+}
 
-struct Route {
-    stream: Stream,
-    ended: Option<oneshot::Sender<()>>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Payload {
+    Scan(ScanResult),
+    Peripheral(PeripheralEvent),
+    Indication(Vec<u8>),
+    Stopped,
 }
 
 enum Stream {
@@ -37,85 +43,53 @@ enum Stream {
     Connection(mpsc::Sender<Vec<u8>>),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Event {
-    Discovered { id: u64, result: ScanResult },
-    ScanStopped(u64),
-    ClientConnected(u64),
-    ClientDisconnected(u64),
-    Subscribed(u64),
-    Written { id: u64, data: Vec<u8> },
-    PeripheralStopped(u64),
-    Indicated { id: u64, data: Vec<u8> },
-    Disconnected(u64),
-}
+type Routes = Mutex<HashMap<u64, (Stream, oneshot::Sender<()>)>>;
 
 impl Event {
-    fn deliver(self, streams: &Streams) {
-        let mut routes = streams.lock().unwrap();
-        let id = match &self {
-            Self::ScanStopped(id) | Self::PeripheralStopped(id) | Self::Disconnected(id) => {
-                routes.remove(id);
-                return;
-            }
-            Self::Discovered { id, .. }
-            | Self::Indicated { id, .. }
-            | Self::Written { id, .. }
-            | Self::ClientConnected(id)
-            | Self::ClientDisconnected(id)
-            | Self::Subscribed(id) => *id,
-        };
-        let Some(route) = routes.get_mut(&id) else {
+    fn deliver(self, routes: &Routes) {
+        let mut routes = routes.lock().unwrap();
+        let Some((stream, _)) = routes.get(&self.id) else {
             return;
         };
-        let failed = match (&route.stream, self) {
-            (Stream::Scan(tx), Self::Discovered { result, .. }) => {
-                // Scan updates are lossy; GATT writes and indications must stay ordered.
+        // Scan updates may be dropped. A gap in GATT data ends the session instead.
+        let stop = match (stream, self.event) {
+            (_, Payload::Stopped) => true,
+            (Stream::Scan(tx), Payload::Scan(result)) => {
                 let _ = tx.try_send(result);
-                return;
+                false
             }
-            (Stream::Connection(tx), Self::Indicated { data, .. }) => tx.try_send(data).is_err(),
-            (Stream::Peripheral(tx), event) => {
-                let event = match event {
-                    Self::ClientConnected(_) => PeripheralEvent::Connected,
-                    Self::ClientDisconnected(_) => PeripheralEvent::Disconnected,
-                    Self::Subscribed(_) => PeripheralEvent::Subscribed,
-                    Self::Written { data, .. } => PeripheralEvent::Write(data),
-                    _ => return,
-                };
-                tx.try_send(event).is_err()
-            }
+            (Stream::Peripheral(tx), Payload::Peripheral(event)) => tx.try_send(event).is_err(),
+            (Stream::Connection(tx), Payload::Indication(data)) => tx.try_send(data).is_err(),
             _ => return,
         };
-        if failed {
-            route.ended.take();
+        if stop {
+            routes.remove(&self.id);
         }
     }
 }
 
 pub(crate) struct Backend<R: Runtime> {
     handle: PluginHandle<R>,
-    streams: Arc<Streams>,
+    routes: Arc<Routes>,
 }
 
 impl<R: Runtime> Clone for Backend<R> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle.clone(),
-            streams: self.streams.clone(),
+            routes: self.routes.clone(),
         }
     }
 }
 
 impl<R: Runtime> Backend<R> {
     pub(crate) fn new<C: DeserializeOwned>(api: PluginApi<R, C>) -> Result<Self> {
-        let handle = api.register_android_plugin(PLUGIN_IDENTIFIER, "BlePlugin")?;
-        let streams = Arc::new(Streams::default());
-        let weak = Arc::downgrade(&streams);
+        let handle = api.register_android_plugin("com.plugin.ble", "BlePlugin")?;
+        let routes = Arc::new(Routes::default());
+        let weak = Arc::downgrade(&routes);
         let events = Channel::<()>::new(move |body| {
-            if let Some(streams) = weak.upgrade() {
-                body.deserialize::<Event>()?.deliver(&streams);
+            if let Some(routes) = weak.upgrade() {
+                body.deserialize::<Event>()?.deliver(&routes);
             }
             Ok(())
         });
@@ -123,30 +97,28 @@ impl<R: Runtime> Backend<R> {
             "registerListener",
             json!({ "event": "ble", "handler": events }),
         )?;
-        Ok(Self { handle, streams })
+        Ok(Self { handle, routes })
+    }
+
+    async fn permissions(&self, command: &str, args: Value) -> Result<PermissionState> {
+        let response: PermissionResponse =
+            self.handle.run_mobile_plugin_async(command, args).await?;
+        Ok(response.bluetooth)
     }
 
     pub(crate) async fn check_permissions(&self) -> Result<PermissionState> {
-        self.handle
-            .run_mobile_plugin_async::<PermissionResponse>("checkPermissions", ())
-            .await
-            .map(|r| r.bluetooth)
-            .map_err(Into::into)
+        self.permissions("checkPermissions", Value::Null).await
     }
 
     pub(crate) async fn request_permissions(&self) -> Result<PermissionState> {
-        self.handle
-            .run_mobile_plugin_async::<PermissionResponse>("requestPermissions", json!({}))
-            .await
-            .map(|r| r.bluetooth)
-            .map_err(Into::into)
+        self.permissions("requestPermissions", json!({})).await
     }
 
     pub(crate) async fn capabilities(&self) -> Result<Capabilities> {
-        self.handle
+        Ok(self
+            .handle
             .run_mobile_plugin_async("capabilities", ())
-            .await
-            .map_err(Into::into)
+            .await?)
     }
 
     pub(crate) async fn scan(
@@ -155,13 +127,9 @@ impl<R: Runtime> Backend<R> {
         services: Vec<Uuid>,
         tx: mpsc::Sender<ScanResult>,
     ) -> Result<()> {
-        self.execute(
-            ctx,
-            Stream::Scan(tx),
-            json!({ "serviceUuids": services }),
-            |()| TaskData::Scan,
-        )
-        .await
+        let args = json!({ "serviceUuids": services });
+        self.execute(ctx, Stream::Scan(tx), args, |()| TaskData::Scan)
+            .await
     }
 
     pub(crate) async fn start_peripheral(
@@ -170,20 +138,11 @@ impl<R: Runtime> Backend<R> {
         options: PeripheralOptions,
         tx: mpsc::Sender<PeripheralEvent>,
     ) -> Result<()> {
-        let id = ctx.id();
-        let args = json!({
-            "serviceUuid": options.profile.service_uuid,
-            "writeCharUuid": options.profile.write_char_uuid,
-            "indicateCharUuid": options.profile.indicate_char_uuid,
-            "companyId": options.manufacturer_data.as_ref().map(|(c, _)| *c),
-            "manufacturerData": options.manufacturer_data.as_ref().map(|(_, d)| d),
-        });
+        let mut args = json!(options.profile);
+        args["serviceData"] = json!(options.service_data);
+        let peripheral = Peripheral(self.sender(ctx.id()));
         self.execute(ctx, Stream::Peripheral(tx), args, |()| {
-            TaskData::Peripheral(Arc::new(Peripheral(sender(
-                self.handle.clone(),
-                "indicate",
-                id,
-            ))))
+            TaskData::Peripheral(Arc::new(peripheral))
         })
         .await
     }
@@ -195,18 +154,11 @@ impl<R: Runtime> Backend<R> {
         profile: GattProfile,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
-        let id = ctx.id();
-        let args = json!({
-            "address": address,
-            "serviceUuid": profile.service_uuid,
-            "writeCharUuid": profile.write_char_uuid,
-            "indicateCharUuid": profile.indicate_char_uuid,
-        });
+        let mut args = json!(profile);
+        args["address"] = json!(address);
+        let connection = Arc::new(Connection(self.sender(ctx.id())));
         self.execute(ctx, Stream::Connection(tx), args, |mtu| {
-            TaskData::Connection {
-                connection: Arc::new(Connection(sender(self.handle.clone(), "write", id))),
-                mtu,
-            }
+            TaskData::Connection { connection, mtu }
         })
         .await
     }
@@ -215,48 +167,46 @@ impl<R: Runtime> Backend<R> {
         &self,
         ctx: Context,
         stream: Stream,
-        mut args: serde_json::Value,
+        mut args: Value,
         build: impl FnOnce(V) -> TaskData,
     ) -> Result<()> {
         let id = ctx.id();
         args["id"] = json!(id);
-        let (start, stop) = match &stream {
-            Stream::Scan(_) => ("startScan", "stopScan"),
-            Stream::Peripheral(_) => ("startPeripheral", "stopPeripheral"),
-            Stream::Connection(_) => ("connect", "disconnect"),
+        let start = match &stream {
+            Stream::Scan(_) => "startScan",
+            Stream::Peripheral(_) => "startPeripheral",
+            Stream::Connection(_) => "connect",
         };
         let (ended, end) = oneshot::channel();
-        self.streams.lock().unwrap().insert(
-            id,
-            Route {
-                stream,
-                ended: Some(ended),
-            },
-        );
-
-        let cleanup = async {
-            // A native stop event has already removed its route.
-            let route = self.streams.lock().unwrap().remove(&id);
-            if route.is_some() {
-                self.handle
-                    .run_mobile_plugin_async::<()>(stop, json!({ "id": id }))
-                    .await?;
-            }
-            Ok(())
-        };
+        self.routes.lock().unwrap().insert(id, (stream, ended));
         ctx.run(
             async {
-                let value = self
-                    .handle
-                    .run_mobile_plugin_async::<V>(start, args)
-                    .await?;
+                let value = self.handle.run_mobile_plugin_async(start, args).await?;
                 ctx.ready(build(value))?;
                 let _ = end.await;
                 Ok(())
             },
-            cleanup,
+            async {
+                self.routes.lock().unwrap().remove(&id);
+                self.handle
+                    .run_mobile_plugin_async::<()>("stop", json!({ "id": id }))
+                    .await?;
+                Ok(())
+            },
         )
         .await
+    }
+
+    fn sender(&self, id: u64) -> SendData {
+        let handle = self.handle.clone();
+        Box::new(move |data| {
+            let handle = handle.clone();
+            Box::pin(async move {
+                Ok(handle
+                    .run_mobile_plugin_async("sendData", json!({ "id": id, "data": data }))
+                    .await?)
+            })
+        })
     }
 }
 
@@ -276,16 +226,4 @@ impl Connection {
     pub(crate) async fn write(&self, data: Vec<u8>) -> Result<()> {
         (self.0)(data).await
     }
-}
-
-fn sender(handle: PluginHandle<impl Runtime>, command: &'static str, id: u64) -> SendData {
-    Box::new(move |data| {
-        let handle = handle.clone();
-        Box::pin(async move {
-            handle
-                .run_mobile_plugin_async(command, json!({ "id": id, "data": data }))
-                .await
-                .map_err(Into::into)
-        })
-    })
 }

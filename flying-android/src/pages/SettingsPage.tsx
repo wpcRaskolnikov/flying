@@ -20,6 +20,7 @@ import type { NearbyServiceState, PickedEntity } from "../types";
 import UpdateSection from "./UpdateSection";
 
 const encoder = new TextEncoder();
+const NICKNAME_BYTE_LIMIT = 12;
 
 type SettingFieldProps = {
   id: string;
@@ -125,7 +126,7 @@ function SettingsPage() {
   const [version, setVersion] = useState<string>("");
   const [deviceName, setDeviceName] = useState<string | null>(null);
   const [isAndroid] = useState(() => platform() === "android");
-  const nameByteLimit = isAndroid ? 6 : 12;
+
 
   const [nearbyEnabled, setNearbyEnabled] = useState<boolean>(true);
   const [savingNearby, setSavingNearby] = useState<boolean>(false);
@@ -278,13 +279,13 @@ function SettingsPage() {
         <SettingField
           id="device-nickname"
           label="Device Nickname"
-          hint={`max ${nameByteLimit} bytes`}
+          hint={`max ${NICKNAME_BYTE_LIMIT} bytes`}
           value={deviceName ?? ""}
           disabled={savingNearby || deviceName === null}
           validate={(value) => {
             const name = value.trim();
             if (!name) return "Enter a nickname.";
-            return encoder.encode(name).length <= nameByteLimit || `Use at most ${nameByteLimit} UTF-8 bytes.`;
+            return encoder.encode(name).length <= NICKNAME_BYTE_LIMIT || `Use at most ${NICKNAME_BYTE_LIMIT} UTF-8 bytes.`;
           }}
           resetLabel="New nickname"
           save={saveDeviceName}

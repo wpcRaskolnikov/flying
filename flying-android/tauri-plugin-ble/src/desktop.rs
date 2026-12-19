@@ -21,17 +21,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 impl ScanResult {
     fn from_peripheral(p: &simplersble::Peripheral) -> Option<Self> {
         let address = p.address().ok().filter(|a| !a.is_empty())?;
+        let mut service_uuids = Vec::new();
+        let mut service_data = std::collections::HashMap::new();
+        for service in p.services().unwrap_or_default() {
+            if let Ok(uuid) = Uuid::parse_str(&service.uuid()) {
+                service_uuids.push(uuid);
+                let data = service.data();
+                if !data.is_empty() {
+                    service_data.insert(uuid, data);
+                }
+            }
+        }
         Some(Self {
             address,
             name: p.identifier().ok().filter(|s| !s.trim().is_empty()),
             rssi: p.rssi().ok(),
-            service_uuids: p
-                .services()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|s| Uuid::parse_str(&s.uuid()).ok())
-                .collect(),
-            manufacturer_data: p.manufacturer_data().unwrap_or_default(),
+            service_uuids,
+            service_data,
         })
     }
 }
@@ -238,13 +244,12 @@ impl Peripheral {
         local: &LocalPeripheral,
         options: PeripheralOptions,
     ) -> Result<(LocalCharacteristic, LocalCharacteristic)> {
+        if !options.service_data.is_empty() {
+            return Err(Error::Unsupported);
+        }
         let uuid = options.profile.service_uuid.to_string();
         local.add_advertised_service(&uuid)?;
 
-        #[cfg(target_os = "linux")]
-        if let Some((company_id, data)) = options.manufacturer_data {
-            local.set_advertised_manufacturer_data(company_id, &data)?;
-        }
         #[cfg(target_os = "linux")]
         use simplersble::advanced::linux as adv;
         #[cfg(target_os = "macos")]
@@ -364,7 +369,11 @@ impl Connection {
                     let _ = Self::disconnect(&peripheral);
                 })?;
 
-            let mtu = usize::from(peripheral.mtu().unwrap_or(0));
+            // SimpleRsBLE reports the payload length, excluding the ATT header.
+            let mtu = match peripheral.mtu() {
+                Ok(payload @ 20..=514) => payload + 3,
+                _ => 23,
+            };
             let events = Self::listen(events, updates, tx);
 
             let target = peripheral.clone();

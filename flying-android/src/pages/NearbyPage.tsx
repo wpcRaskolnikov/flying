@@ -17,7 +17,7 @@ import {
   Bluetooth as BluetoothIcon,
   BluetoothSearching as BluetoothSearchingIcon,
   Close as CloseIcon,
-  Computer as DesktopIcon,
+
   DevicesOther as DeviceIcon,
   FolderOpen as FolderIcon,
   InsertDriveFile as FileIcon,
@@ -46,7 +46,7 @@ type NearbyTransfer = {
 };
 
 const deviceIcons: Record<NearbyDeviceKind, typeof DeviceIcon> = {
-  desktop: DesktopIcon,
+
   mobile: MobileIcon,
   unknown: DeviceIcon,
 };
@@ -588,10 +588,10 @@ function NearbyPage() {
           peers.map((peer) => {
             const Icon = deviceIcons[peer.kind] ?? DeviceIcon;
             const displayName =
-              peer.manuName && peer.manuName !== peer.name
+              peer.nickname && peer.nickname !== peer.name
                 ? peer.name === `Flying-${peer.deviceId.slice(0, 4)}`
-                  ? peer.manuName
-                  : `${peer.manuName} - ${peer.name}`
+                  ? peer.nickname
+                  : `${peer.nickname} - ${peer.name}`
                 : peer.name;
             const transfer = transfers[peer.deviceId];
             const transferActive =

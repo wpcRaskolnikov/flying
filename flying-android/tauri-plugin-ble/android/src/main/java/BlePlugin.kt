@@ -19,129 +19,40 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import org.simpleble.android.*
+import no.nordicsemi.kotlin.ble.advertiser.android.AdvertisingPayload
+import no.nordicsemi.kotlin.ble.advertiser.android.BluetoothLeAdvertiser
+import no.nordicsemi.kotlin.ble.advertiser.android.native
+import no.nordicsemi.kotlin.ble.client.RemoteCharacteristic
+import no.nordicsemi.kotlin.ble.client.RemoteServices
+import no.nordicsemi.kotlin.ble.client.android.CentralManager
+import no.nordicsemi.kotlin.ble.client.android.Peripheral
+import no.nordicsemi.kotlin.ble.client.android.native
+import no.nordicsemi.kotlin.ble.core.CharacteristicProperty
+import no.nordicsemi.kotlin.ble.core.ConnectionState
+import no.nordicsemi.kotlin.ble.core.OperationStatus
+import no.nordicsemi.kotlin.ble.core.Permission as GattPermission
+import no.nordicsemi.kotlin.ble.core.WriteType
+import no.nordicsemi.kotlin.ble.environment.android.NativeAndroidEnvironment
+import no.nordicsemi.kotlin.ble.server.WriteResponse
+import no.nordicsemi.kotlin.ble.server.android.LocalServer
+import no.nordicsemi.kotlin.ble.server.android.native
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
+private class BleError(val code: String, message: String) : Exception(message)
 private class Disconnected : Exception("BLE connection closed")
-private class NoAdapter : Exception("No BLE adapter")
 
-private fun JSObject.bytes(key: String) =
+private fun JSONObject.bytes(key: String) =
     getJSONArray(key).let { ByteArray(it.length()) { i -> it.getInt(i).toByte() } }
 
 private fun ByteArray.toU8List() = map { it.toInt() and 0xff }
 
-private class ScanSession(val id: Long, val adapter: Adapter, val scope: CoroutineScope)
-
-private class ConnectionSession(
-    val peer: Peripheral,
-    val service: BluetoothUUID,
-    val writeChar: BluetoothUUID,
-    val indicateChar: BluetoothUUID,
-    val scope: CoroutineScope
-) {
-    suspend fun awaitIndications() {
-        // SimpleDroidBLE's callbackFlow starts the CCCD write asynchronously. Only a
-        // confirmed indication bit (0x0002, little-endian) permits the first BTP write.
-        val cccd = BluetoothUUID("00002902-0000-1000-8000-00805f9b34fb")
-        var lastError: SimpleDroidBleException? = null
-        repeat(20) {
-            delay(100)
-            if (!peer.isConnected) throw Disconnected()
-            val value = try {
-                peer.read(service, indicateChar, cccd)
-            } catch (error: SimpleDroidBleException) {
-                // Android may reject the read while the descriptor write is pending.
-                lastError = error
-                return@repeat
-            }
-            if (value.size == 2 && (value[0].toInt() and 0x02) != 0) return
-            lastError = null
-        }
-        throw IllegalStateException("BLE indication subscription not confirmed for $indicateChar", lastError)
-    }
-}
-
-private class ServerSession(
-    val id: Long,
-    private val local: LocalPeripheral,
-    private val scope: CoroutineScope,
-    private val emit: (String, Any) -> Unit
-) {
-    private var writeChar: LocalCharacteristic? = null
-    private var indicateChar: LocalCharacteristic? = null
-    private var client: String? = null
-
-    // Emit under the lock so a write never overtakes the clientConnected that admitted it.
-    @Synchronized
-    private fun onClient(address: String, connected: Boolean) {
-        if (connected && client == null) {
-            client = address
-            emit("clientConnected", id)
-        } else if (connected && client != address) {
-            // Writes have no source address. End this server rather than mix clients.
-            client = null
-            emit("peripheralStopped", id)
-        } else if (!connected && client == address) {
-            client = null
-            emit("clientDisconnected", id)
-        }
-    }
-
-    @Synchronized
-    private fun onWrite(data: ByteArray) {
-        if (client != null) emit("written", mapOf("id" to id, "data" to data.toU8List()))
-    }
-
-    @Synchronized
-    private fun onSubscribed() {
-        if (client != null) emit("subscribed", id)
-    }
-
-    suspend fun start(args: JSObject) {
-        val uuid = BluetoothUUID(args.getString("serviceUuid"))
-        local.addAdvertisedService(uuid)
-        if (!args.isNull("companyId") && !args.isNull("manufacturerData")) {
-            local.setAdvertisedManufacturerData(args.getInt("companyId"), args.bytes("manufacturerData"))
-        }
-        val service = local.addService(uuid)
-        writeChar = service.addCharacteristic(
-            BluetoothUUID(args.getString("writeCharUuid")),
-            LocalCharacteristicCapability.WriteRequest
-        )
-        indicateChar = service.addCharacteristic(
-            BluetoothUUID(args.getString("indicateCharUuid")),
-            LocalCharacteristicCapability.Indicate
-        )
-        writeChar!!.setWriteHandler(::onWrite)
-        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            indicateChar!!.onSubscribed.collect { onSubscribed() }
-        }
-        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            local.onClientConnected.collect { onClient(it.value, true) }
-        }
-        scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            local.onClientDisconnected.collect { onClient(it.value, false) }
-        }
-        local.start()
-    }
-
-    @Synchronized
-    fun indicate(data: ByteArray) {
-        if (client == null) throw Disconnected()
-        indicateChar!!.value = data
-    }
-
-    suspend fun stop() {
-        scope.cancel()
-        try {
-            local.stop()
-        } finally {
-            writeChar?.setWriteHandler(null)
-        }
-    }
-}
-
+@OptIn(ExperimentalUuidApi::class)
 @TauriPlugin(
     permissions = [
         Permission(
@@ -156,19 +67,20 @@ private class ServerSession(
 )
 class BlePlugin(private val activity: Activity) : Plugin(activity) {
     private val context = activity.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val connections = ConcurrentHashMap<Long, ConnectionSession>()
-
-    @Volatile private var lastAdapter: Adapter? = null
-    @Volatile private var scan: ScanSession? = null
-    @Volatile private var server: ServerSession? = null
+    private val pluginScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessions = ConcurrentHashMap<Long, Session>()
+    private val environment by lazy {
+        NativeAndroidEnvironment.getInstance(context, isNeverForLocationFlagSet = true)
+    }
+    private val centralManager = lazy { CentralManager.Factory.native(environment, pluginScope) }
+    private val central by centralManager
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED &&
                 intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON
             ) {
-                scope.launch { resetAll(notify = true) }
+                pluginScope.launch { resetAll(notify = true) }
             }
         }
     }
@@ -182,288 +94,287 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         )
     }
 
-    private fun emit(name: String, value: Any) = triggerObject("ble", mapOf(name to value))
-
-    private fun childScope() = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
-
-    private fun launchCommand(
-        invoke: Invoke,
-        jobScope: CoroutineScope = scope,
-        block: suspend () -> Any
-    ) {
-        jobScope.launch {
-            runCatching { block() }.fold(
-                { if (it == Unit) invoke.resolve() else invoke.resolveObject(it) },
-                {
-                    when (it) {
-                        is NoAdapter -> invoke.reject(it.message, "NO_ADAPTER")
-                        is SecurityException -> invoke.reject(it.message, "PERMISSION_DENIED")
-                        is Disconnected, is CancellationException -> invoke.reject(it.message, "DISCONNECTED")
-                        is UnsupportedOperationException -> invoke.reject(it.message, "UNSUPPORTED")
-                        else -> invoke.reject(it.message ?: it.toString(), "PLATFORM")
+    private abstract inner class Session(val args: JSObject) {
+        val id = args.getLong("id")
+        val job = SupervisorJob(pluginScope.coroutineContext.job)
+        val scope = CoroutineScope(pluginScope.coroutineContext + job)
+        val cleanup: Deferred<Unit> by lazy {
+            pluginScope.async {
+                withContext(NonCancellable) {
+                    try {
+                        job.cancelAndJoin()
+                        stop()
+                    } finally {
+                        sessions.remove(id, this@Session)
                     }
                 }
-            )
+            }
+        }
+
+        fun emit(event: Any) = triggerObject("ble", mapOf("id" to id, "event" to event))
+        fun ended() {
+            emit("stopped")
+            scope.cancel()
+        }
+
+        fun observe(ready: CompletableDeferred<Unit>? = null, block: suspend () -> Unit) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    block()
+                    throw Disconnected()
+                } catch (error: CancellationException) {
+                    ready?.cancel(error)
+                    throw error
+                } catch (error: Exception) {
+                    if (ready?.completeExceptionally(error) != true) {
+                        if (error !is Disconnected) Log.w("BlePlugin", "BLE session $id stopped", error)
+                        ended()
+                    }
+                }
+            }
+        }
+
+        abstract suspend fun start(): Any
+        open suspend fun stop() {}
+        open suspend fun send(data: ByteArray): Unit = throw Disconnected()
+    }
+
+    private fun command(invoke: Invoke, block: suspend () -> Any) {
+        pluginScope.launch {
+            try {
+                val result = block()
+                if (result == Unit) invoke.resolve() else invoke.resolveObject(result)
+            } catch (error: Throwable) {
+                val code = when (error) {
+                    is BleError -> error.code
+                    is SecurityException -> "PERMISSION_DENIED"
+                    is Disconnected, is CancellationException -> "DISCONNECTED"
+                    is UnsupportedOperationException -> "UNSUPPORTED"
+                    else -> "PLATFORM"
+                }
+                invoke.reject(error.message ?: error.toString(), code)
+            }
         }
     }
 
     private val adapter: BluetoothAdapter?
         get() = context.getSystemService(BluetoothManager::class.java)?.adapter
 
-    private fun checkAdapter(invoke: Invoke): Boolean {
-        try {
-            val current = adapter
-            when {
-                current == null -> invoke.reject("No BLE adapter", "NO_ADAPTER")
-                current.state != BluetoothAdapter.STATE_ON -> invoke.reject("Bluetooth is turned off", "DISABLED")
-                else -> return true
-            }
-        } catch (error: SecurityException) {
-            invoke.reject(error.message, "PERMISSION_DENIED")
-        }
-        return false
-    }
-
-    private fun nativeAdapter(): Adapter = Adapter.getAdapters().firstOrNull() ?: throw NoAdapter()
 
     @Command
-    fun capabilities(invoke: Invoke) {
+    fun capabilities(invoke: Invoke) = command(invoke) {
         val current = adapter
         if (current != null && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
             PackageManager.PERMISSION_GRANTED
-        ) {
-            invoke.reject("Bluetooth access denied", "PERMISSION_DENIED")
-            return
-        }
-        try {
-            invoke.resolveObject(mapOf(
-                "hasAdapter" to (current != null),
-                "enabled" to (current?.state == BluetoothAdapter.STATE_ON)
-            ))
-        } catch (error: SecurityException) {
-            invoke.reject(error.message, "PERMISSION_DENIED")
-        }
+        ) throw SecurityException("Bluetooth access denied")
+        mapOf("hasAdapter" to (current != null), "enabled" to (current?.state == BluetoothAdapter.STATE_ON))
     }
 
-    @Command
-    fun startScan(invoke: Invoke) {
-        val args = invoke.getArgs()
-        val id = args.getLong("id")
-        val array = args.optJSONArray("serviceUuids")
-        val services = List(array?.length() ?: 0) { array!!.getString(it) }
-        if (scan != null) {
-            invoke.reject("BLE scan already active", "BUSY")
-            return
-        }
-        if (!checkAdapter(invoke)) return
-        launchCommand(invoke) {
-            val scanner = nativeAdapter().also { lastAdapter = it }
-            val session = ScanSession(id, scanner, childScope())
-            scan = session
-            try {
-                for (flow in listOf(scanner.onScanFound, scanner.onScanUpdated)) {
-                    session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        flow.collect { peer -> if (scan === session) discovered(id, services, peer) }
-                    }
+    private fun start(invoke: Invoke, session: Session) {
+        // Register before dispatch so cancellation during startup can find the session.
+        sessions[session.id] = session
+        command(invoke) {
+            session.scope.async {
+                val current = adapter ?: throw BleError("NO_ADAPTER", "No BLE adapter")
+                if (current.state != BluetoothAdapter.STATE_ON) {
+                    throw BleError("DISABLED", "Bluetooth is turned off")
                 }
-                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    scanner.onScanStop.first()
-                    if (scan === session) {
-                        scan = null
-                        session.scope.cancel()
-                        emit("scanStopped", id)
-                    }
-                }
-                scanner.scanStart()
-            } catch (error: Throwable) {
-                releaseScan(id, notify = false)
-                throw error
-            }
+                session.start()
+            }.await()
         }
     }
 
-    private fun discovered(id: Long, serviceUuids: List<String>, peer: Peripheral) {
-        val address = peer.address.value.ifBlank { return }
-        val services = peer.services().map { it.uuid.value }
-        if (serviceUuids.isNotEmpty() &&
-            services.none { s -> serviceUuids.any { it.equals(s, ignoreCase = true) } }
-        ) return
-        emit(
-            "discovered",
-            mapOf(
-                "id" to id,
-                "result" to mapOf(
-                    "address" to address,
-                    "name" to peer.identifier.ifBlank { null },
-                    "rssi" to peer.rssi,
-                    "serviceUuids" to services,
-                    "manufacturerData" to peer.manufacturerData().mapValues { it.value.toU8List() }
-                )
-            )
-        )
-    }
-
-    private fun releaseScan(id: Long?, notify: Boolean) {
-        val session = scan ?: return
-        if (id != null && session.id != id) return
-        scan = null
-        session.scope.cancel()
-        runCatching { session.adapter.scanStop() }
-        if (notify) emit("scanStopped", session.id)
-    }
+    @Command
+    fun startScan(invoke: Invoke) = start(invoke, ScanSession(invoke.getArgs()))
 
     @Command
-    fun stopScan(invoke: Invoke) {
-        val id = invoke.getArgs().getLong("id")
-        launchCommand(invoke) { releaseScan(id, notify = false) }
-    }
+    fun startPeripheral(invoke: Invoke) = start(invoke, ServerSession(invoke.getArgs()))
 
     @Command
-    fun startPeripheral(invoke: Invoke) {
+    fun connect(invoke: Invoke) = start(invoke, ConnectionSession(invoke.getArgs()))
+
+    @Command
+    fun sendData(invoke: Invoke) = command(invoke) {
         val args = invoke.getArgs()
-        val id = args.getLong("id")
-        if (server != null) {
-            invoke.reject("BLE peripheral already active", "BUSY")
-            return
-        }
-        if (!checkAdapter(invoke)) return
-        launchCommand(invoke) {
-            val session = ServerSession(
-                id,
-                nativeAdapter().createLocalPeripheral(context),
-                childScope(),
-                ::emit
-            )
-            server = session
-            try {
-                session.start(args)
-            } catch (error: Throwable) {
-                releaseServer(id, notify = false)
-                throw error
-            }
-        }
-    }
-
-    private suspend fun releaseServer(id: Long?, notify: Boolean) {
-        val session = server ?: return
-        if (id != null && session.id != id) return
-        server = null
-        if (notify) emit("peripheralStopped", session.id)
-        withContext(NonCancellable) { runCatching { session.stop() } }
+        val session = sessions[args.getLong("id")] ?: throw Disconnected()
+        session.scope.async { session.send(args.bytes("data")) }.await()
     }
 
     @Command
-    fun stopPeripheral(invoke: Invoke) {
-        val id = invoke.getArgs().getLong("id")
-        launchCommand(invoke) { releaseServer(id, notify = false) }
-    }
+    fun stop(invoke: Invoke) = command(invoke) { release(invoke.getArgs().getLong("id")) }
 
-    @Command
-    fun indicate(invoke: Invoke) {
-        val args = invoke.getArgs()
-        val id = args.getLong("id")
-        val data = args.bytes("data")
-        launchCommand(invoke) {
-            val session = server?.takeIf { it.id == id } ?: throw Disconnected()
-            session.indicate(data)
-        }
-    }
-
-    @Command
-    fun connect(invoke: Invoke) {
-        if (!checkAdapter(invoke)) return
-        val args = invoke.getArgs()
-        val id = args.getLong("id")
-        val address = args.getString("address")
-        val peer = lastAdapter?.scanGetResults()?.firstOrNull { it.address.value == address }
-        if (peer == null) {
-            invoke.reject("BLE peripheral not found: $address", "PEER_NOT_FOUND")
-            return
-        }
-        val session = ConnectionSession(
-            peer,
-            BluetoothUUID(args.getString("serviceUuid")),
-            BluetoothUUID(args.getString("writeCharUuid")),
-            BluetoothUUID(args.getString("indicateCharUuid")),
-            childScope()
-        )
-        connections[id] = session
-        launchCommand(invoke, session.scope) {
-            try {
-                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    peer.onDisconnected.first()
-                    releaseConnection(id, notify = true)
-                }
-                if (!peer.isConnected) peer.connect()
-                if (!peer.isConnected || connections[id] !== session) throw Disconnected()
-                session.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        peer.indicate(session.service, session.indicateChar).collect { data ->
-                            if (connections[id] === session) {
-                                emit("indicated", mapOf("id" to id, "data" to data.toU8List()))
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        // This collector outlives connect(), so launchCommand cannot catch its failures.
-                        Log.w("BlePlugin", "BLE indication failed for connection $id", error)
-                    } finally {
-                        if (connections[id] === session) {
-                            releaseConnection(id, notify = true)
-                        }
-                    }
-                }
-                session.awaitIndications()
-                if (connections[id] !== session) throw Disconnected()
-                peer.mtu
-            } catch (error: Throwable) {
-                releaseConnection(id, notify = false)
-                throw error
-            }
-        }
-    }
-
-    @Command
-    fun write(invoke: Invoke) {
-        val args = invoke.getArgs()
-        val id = args.getLong("id")
-        val session = connections[id]
-        if (session == null || !session.peer.isConnected) {
-            invoke.reject("BLE connection closed", "DISCONNECTED")
-            return
-        }
-        val data = args.bytes("data")
-        launchCommand(invoke, session.scope) {
-            session.peer.writeRequest(session.service, session.writeChar, data)
-        }
-    }
-
-    private suspend fun releaseConnection(id: Long, notify: Boolean) {
-        val session = connections.remove(id) ?: return
-        if (notify) emit("disconnected", id)
-        session.scope.cancel()
-        withContext(NonCancellable) {
-            if (session.peer.isConnected) runCatching { session.peer.disconnect() }
-        }
-    }
-
-    @Command
-    fun disconnect(invoke: Invoke) {
-        val id = invoke.getArgs().getLong("id")
-        launchCommand(invoke) { releaseConnection(id, notify = false) }
+    private suspend fun release(id: Long, notify: Boolean = false) {
+        val session = sessions[id] ?: return
+        if (notify) session.emit("stopped")
+        session.cleanup.await()
     }
 
     private suspend fun resetAll(notify: Boolean) {
-        releaseScan(null, notify)
-        releaseServer(null, notify)
-        connections.keys.toList().forEach { releaseConnection(it, notify) }
+        for (id in sessions.keys.toList()) {
+            try {
+                release(id, notify)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w("BlePlugin", "BLE cleanup failed for $id", error)
+            }
+        }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
         if (activity !== this.activity) return
         runCatching { context.unregisterReceiver(receiver) }
         runBlocking { withTimeoutOrNull(2_000) { resetAll(notify = false) } }
-        scope.cancel()
+        if (centralManager.isInitialized()) central.close()
+        pluginScope.cancel()
+    }
+
+    private inner class ScanSession(args: JSObject) : Session(args) {
+        private val filters = args.getJSONArray("serviceUuids").let { array ->
+            List(array.length()) { Uuid.parse(array.getString(it)) }
+        }
+
+        override suspend fun start() {
+            observe {
+                central.scan(timeout = Duration.INFINITE) {
+                    if (filters.isNotEmpty()) Any { filters.forEach { ServiceUuid(it) } }
+                }.collect { result ->
+                    val ad = result.advertisingData
+                    emit(mapOf("scan" to mapOf(
+                        "address" to result.peripheral.identifier,
+                        "name" to (ad.name ?: result.peripheral.name),
+                        "rssi" to result.rssi,
+                        "serviceUuids" to ad.serviceUuids.map { it.toString() },
+                        "serviceData" to ad.serviceData.mapKeys { it.key.toString() }.mapValues { it.value.toU8List() }
+                    )))
+                }
+            }
+        }
+    }
+
+    private inner class ServerSession(args: JSObject) : Session(args) {
+        private lateinit var local: LocalServer
+        private val serviceUuid = Uuid.parse(args.getString("serviceUuid"))
+        private val writeUuid = Uuid.parse(args.getString("writeCharUuid"))
+        private val indicateUuid = Uuid.parse(args.getString("indicateCharUuid"))
+        private var client: String? = null
+        private var subscribed = false
+
+        private fun peripheral(event: Any) = emit(mapOf("peripheral" to event))
+
+        private fun syncClient(address: String?, didSubscribe: Boolean) {
+            if (client != address) {
+                if (client != null) peripheral("disconnected")
+                client = address
+                subscribed = false
+                if (address != null) peripheral("connected")
+            }
+            if (didSubscribe && !subscribed) peripheral("subscribed")
+            subscribed = didSubscribe
+        }
+
+        override suspend fun start() {
+            val ready = CompletableDeferred<Unit>()
+            local = LocalServer.Factory.native(environment, scope)
+            val service = local.setup {
+                Service(serviceUuid) {
+                    Characteristic(writeUuid, CharacteristicProperty.WRITE, GattPermission.WRITE)
+                    Characteristic(indicateUuid, CharacteristicProperty.INDICATE)
+                }
+            }.single()
+            val rx = service.characteristics.first { it.uuid == writeUuid }
+            val tx = service.characteristics.first { it.uuid == indicateUuid }
+
+            // Both the Nordic state flows and the write handler may observe a new client first.
+            fun sync() {
+                val connected = local.connectedClients.value.singleOrNull()?.address
+                syncClient(connected, tx.subscribers.value.any { it.identifier == connected })
+            }
+            rx.onWrite {
+                synchronized(this@ServerSession) {
+                    sync()
+                    if (!responseNeeded || client.identifier != this@ServerSession.client) {
+                        WriteResponse.Failure(OperationStatus.WriteNotPermitted)
+                    } else {
+                        peripheral(mapOf("write" to value.toU8List()))
+                        WriteResponse.Success
+                    }
+                }
+            }
+            observe {
+                combine(local.connectedClients, tx.subscribers) { clients, _ -> clients }.collect {
+                    if (it.size > 1) throw Disconnected()
+                    synchronized(this@ServerSession) { sync() }
+                }
+            }
+            val serviceData = args.getJSONObject("serviceData")
+            observe(ready) {
+                BluetoothLeAdvertiser.Factory.native(environment).advertise(
+                    connectable = true,
+                    payload = AdvertisingPayload(
+                        advertisingData = { ServiceUuid(serviceUuid) },
+                        scanResponse = {
+                            serviceData.keys().forEach { key -> ServiceData(Uuid.parse(key), serviceData.bytes(key)) }
+                        },
+                    ),
+                ) { ready.complete(Unit) }
+            }
+            ready.await()
+        }
+
+        override suspend fun send(data: ByteArray) {
+            val address = synchronized(this) { client } ?: throw Disconnected()
+            val tx = local.services(address).value.singleOrNull()?.characteristics
+                ?.firstOrNull { it.uuid == indicateUuid } ?: throw Disconnected()
+            if (tx.subscribers.value.isEmpty()) throw Disconnected()
+            tx.update(data)
+        }
+
+        override suspend fun stop() {
+            if (::local.isInitialized) local.close()
+        }
+    }
+
+    private inner class ConnectionSession(args: JSObject) : Session(args) {
+        private lateinit var peer: Peripheral
+        private lateinit var writeChar: RemoteCharacteristic
+
+        override suspend fun start(): Any {
+            val address = args.getString("address")
+            peer = central.getPeripheralById(address)
+                ?: throw BleError("PEER_NOT_FOUND", "BLE peripheral not found: $address")
+            central.connect(peer, CentralManager.ConnectionOptions.Direct(retry = 0))
+            observe { peer.state.first { it is ConnectionState.Disconnected } }
+
+            val serviceUuid = Uuid.parse(args.getString("serviceUuid"))
+            val services = peer.services(listOf(serviceUuid)).first {
+                it is RemoteServices.Discovered || it is RemoteServices.Failed
+            }
+            if (services is RemoteServices.Failed) error("BLE service discovery failed: ${services.reason}")
+            val service = (services as RemoteServices.Discovered).services.firstOrNull { it.uuid == serviceUuid }
+                ?: error("BLE service not found: $serviceUuid")
+            val writeUuid = Uuid.parse(args.getString("writeCharUuid"))
+            val indicateUuid = Uuid.parse(args.getString("indicateCharUuid"))
+            writeChar = service.characteristics.firstOrNull { it.uuid == writeUuid }
+                ?: error("BLE write characteristic not found: $writeUuid")
+            val indicateChar = service.characteristics.firstOrNull { it.uuid == indicateUuid }
+                ?: error("BLE indication characteristic not found: $indicateUuid")
+            val ready = CompletableDeferred<Unit>()
+            observe(ready) {
+                indicateChar.subscribe { ready.complete(Unit) }.collect {
+                    emit(mapOf("indication" to it.toU8List()))
+                }
+            }
+            ready.await()
+            return peer.mtu.value ?: throw Disconnected()
+        }
+
+        override suspend fun send(data: ByteArray) {
+            writeChar.write(data, WriteType.WITH_RESPONSE)
+        }
+
+        override suspend fun stop() {
+            if (::peer.isInitialized) peer.disconnect()
+        }
     }
 }

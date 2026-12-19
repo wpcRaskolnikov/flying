@@ -139,15 +139,6 @@ impl<R: Runtime> Ble<R> {
         let TaskData::Connection { mtu, .. } = startup_info else {
             return Err(Error::Platform("Unexpected connection response".into()));
         };
-        let writable_bytes = if (20..=514).contains(&mtu) {
-            mtu.min(512)
-        } else {
-            20
-        };
-        Ok(BleConnection {
-            lease,
-            rx,
-            writable_bytes,
-        })
+        Ok(BleConnection { lease, rx, mtu })
     }
 }

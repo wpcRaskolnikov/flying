@@ -94,7 +94,7 @@ async fn drive(
     let mtu = match &gatt {
         Gatt::Client(link) => {
             btp.set_initiator(true);
-            Some(link.writable_bytes() as u16 + 3)
+            Some(link.mtu())
         }
         Gatt::Server { .. } => None,
     };

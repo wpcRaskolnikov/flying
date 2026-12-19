@@ -36,12 +36,12 @@ export type ConnectionConfig =
   | RelayListenConfig
   | RelayDialConfig;
 
-export type NearbyDeviceKind = "desktop" | "mobile" | "unknown";
+export type NearbyDeviceKind = "mobile" | "unknown";
 
 export interface NearbyPeerDto {
   deviceId: string;
   name: string;
-  manuName?: string;
+  nickname?: string;
   kind: NearbyDeviceKind;
   bleAddress: string;
   rssi: number;

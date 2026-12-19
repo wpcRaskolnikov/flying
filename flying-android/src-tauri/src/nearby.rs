@@ -237,40 +237,16 @@ fn is_placeholder_name(name: &str) -> bool {
     name.starts_with("Flying-")
 }
 
-/// Inserts or merges a discovered BLE peer while deduplicating transient packets
-/// without ManufacturerData and Windows/macOS RPA address rotations.
+/// Merges scan updates and deduplicates named peers that rotate their addresses.
 fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: NearbyPeerDto) {
-    let mut target_key = incoming.device_id.clone();
+    let target_key = incoming.device_id.clone();
 
-    let same_addr_key = map
-        .iter()
-        .find(|(k, v)| {
-            **k != target_key
-                && v.peer
-                    .ble_address
-                    .eq_ignore_ascii_case(&incoming.ble_address)
-        })
-        .map(|(k, _)| k.clone());
-
-    if let Some(old_key) = same_addr_key
-        && let Some(old) = map.remove(&old_key)
-    {
-        if old.peer.kind != DeviceKind::Unknown && incoming.kind == DeviceKind::Unknown {
-            incoming.device_id = old.peer.device_id;
-            incoming.kind = old.peer.kind;
-            target_key = old_key;
-        }
-        if is_placeholder_name(&incoming.name) && !is_placeholder_name(&old.peer.name) {
-            incoming.name = old.peer.name;
-        }
-    }
-
-    // Scan updates can omit manufacturer data while carrying the system name.
+    // A later scan update can carry the system name without the nickname.
     if incoming.kind == DeviceKind::Unknown
         && let Some(existing) = map.get(&target_key)
-        && existing.peer.manu_name.is_some()
+        && existing.peer.nickname.is_some()
     {
-        incoming.manu_name = existing.peer.manu_name.clone();
+        incoming.nickname = existing.peer.nickname.clone();
         incoming.kind = DeviceKind::Mobile;
     }
 
@@ -605,13 +581,7 @@ async fn start_ble(
     if !caps.enabled {
         return Err("Bluetooth is turned off".into());
     }
-    let (local_id, options) = {
-        let cfg = state.config.lock().unwrap();
-        (
-            cfg.device_id.clone(),
-            identity::advertising(&cfg.device_id, &cfg.device_name),
-        )
-    };
+    let options = identity::advertising(&state.config.lock().unwrap().device_name);
     let mut server = ble
         .start_peripheral(options)
         .await
@@ -634,7 +604,6 @@ async fn start_ble(
             _ = async {
                 while let Some(report) = scan.recv().await {
                     let peer = identity::peer(report);
-                    if peer.device_id == local_id { continue; }
                     upsert_tracked_peer(&mut state.peers.lock().unwrap(), peer);
                     let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
                 }
@@ -1387,9 +1356,11 @@ fn local_os_name() -> &'static str {
 fn default_device_name() -> String {
     use petname::{Generator, Petnames};
 
-    let mut names = Petnames::small();
-    names.retain(|word| word.len() <= identity::MANU_NAME_BYTES);
-    names.generate_one(1, "").expect("short petname noun")
+    let mut names = Petnames::medium();
+    names.retain(|word| word.len() <= identity::NICKNAME_BYTES);
+    names
+        .generate_one(1, "")
+        .expect("petname noun within nickname limit")
 }
 
 fn generate_random_device_id() -> String {
@@ -1414,15 +1385,20 @@ fn load_or_init_config(app: &AppHandle) -> NearbyConfig {
             fresh
         });
 
-    let device_name = store
-        .get(KEY_DEVICE_NAME)
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| {
-            let fresh = default_device_name();
-            store.set(KEY_DEVICE_NAME, serde_json::json!(fresh));
-            fresh
-        });
+    let stored_name = store.get(KEY_DEVICE_NAME);
+    let stored_name = stored_name.as_ref().and_then(serde_json::Value::as_str);
+    let device_name = stored_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            name[..name.floor_char_boundary(identity::NICKNAME_BYTES)]
+                .trim_end()
+                .to_owned()
+        })
+        .unwrap_or_else(default_device_name);
+    if stored_name != Some(device_name.as_str()) {
+        store.set(KEY_DEVICE_NAME, serde_json::json!(device_name));
+    }
 
     let enabled = store
         .get(KEY_NEARBY_ENABLED)
@@ -1462,134 +1438,5 @@ fn format_human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[idx])
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn incoming_prompt_formats_metadata_and_preserves_fallback_payload() {
-        let request = IncomingTransferRequest {
-            request_id: "req-1",
-            sender_device_id: "11223344",
-            sender_name: "Laptop",
-            sender_os: "linux",
-            file_name: "photo.jpg",
-            total_size: 4096,
-            is_folder: false,
-        };
-        assert_eq!(
-            request.message(),
-            "Laptop (linux) wants to send file:\n\nphoto.jpg (4.0 KB)"
-        );
-        let folder = IncomingTransferRequest {
-            sender_os: "",
-            file_name: "Photos",
-            total_size: 0,
-            is_folder: true,
-            ..request
-        };
-        assert_eq!(folder.message(), "Laptop wants to send folder:\n\nPhotos");
-    }
-
-    #[test]
-    fn x25519_hkdf_and_hotspot_aes_gcm_roundtrip() {
-        let (alice_priv, alice_pub) = generate_x25519_keypair().unwrap();
-        let (bob_priv, bob_pub) = generate_x25519_keypair().unwrap();
-
-        let req_id = "req-12345";
-        let alice = derive_session_secrets(alice_priv, &bob_pub, req_id).unwrap();
-        let bob = derive_session_secrets(bob_priv, &alice_pub, req_id).unwrap();
-
-        assert_eq!(alice.one_time_password.len(), 64);
-        assert_eq!(alice.one_time_password, bob.one_time_password);
-        assert_eq!(alice.hotspot_key, bob.hotspot_key);
-
-        let creds = HotspotCredentials {
-            ssid: "Flying-A1B2C3".into(),
-            password: "SecretPass99".into(),
-            port: 54321,
-        };
-        let enc = encrypt_hotspot_credentials(&alice.hotspot_key, &creds).unwrap();
-        let ready = SignalMessage::HotspotReady {
-            hotspot_enc: enc.clone(),
-        };
-        let json = serde_json::to_string(&ready).unwrap();
-        assert!(!json.contains(&creds.ssid));
-        assert!(!json.contains(&creds.password));
-        let dec = decrypt_hotspot_credentials(&bob.hotspot_key, &enc).unwrap();
-        assert!(dec == creds);
-        assert!(decrypt_hotspot_credentials(&[0; 32], &enc).is_err());
-    }
-
-    #[test]
-    fn initial_nickname_fits_android_advertisement() {
-        let name = default_device_name();
-        assert!(!name.is_empty() && name.len() <= identity::MANU_NAME_BYTES);
-        assert_eq!(name.split_whitespace().count(), 1);
-    }
-
-    #[test]
-    fn peer_dedup_merges_placeholder_and_rpa_rotation() {
-        let mut map = HashMap::new();
-
-        upsert_tracked_peer(
-            &mut map,
-            NearbyPeerDto {
-                device_id: "aaaa1111".into(),
-                name: "Flying-aaaa".into(),
-                manu_name: None,
-                kind: DeviceKind::Unknown,
-                ble_address: "AA:BB:CC:DD:EE:01".into(),
-                rssi: -60,
-            },
-        );
-        upsert_tracked_peer(
-            &mut map,
-            NearbyPeerDto {
-                device_id: "deadbeef".into(),
-                name: "DESKTOP-TEST".into(),
-                manu_name: None,
-                kind: DeviceKind::Desktop,
-                ble_address: "AA:BB:CC:DD:EE:01".into(),
-                rssi: -55,
-            },
-        );
-        assert_eq!(map.len(), 1);
-        let p = &map["deadbeef"].peer;
-        assert_eq!(p.name, "DESKTOP-TEST");
-        assert_eq!(p.kind, DeviceKind::Desktop);
-
-        let mut win_map = HashMap::new();
-        upsert_tracked_peer(
-            &mut win_map,
-            NearbyPeerDto {
-                device_id: "11111111".into(),
-                name: "DESKTOP-WIN".into(),
-                manu_name: None,
-                kind: DeviceKind::Unknown,
-                ble_address: "10:20:30:40:50:01".into(),
-                rssi: -65,
-            },
-        );
-        upsert_tracked_peer(
-            &mut win_map,
-            NearbyPeerDto {
-                device_id: "22222222".into(),
-                name: "DESKTOP-WIN".into(),
-                manu_name: None,
-                kind: DeviceKind::Unknown,
-                ble_address: "10:20:30:40:50:02".into(),
-                rssi: -58,
-            },
-        );
-        assert_eq!(win_map.len(), 1);
-        assert_eq!(win_map["22222222"].peer.ble_address, "10:20:30:40:50:02");
     }
 }

@@ -16,7 +16,7 @@ pub struct ScanResult {
     pub name: Option<String>,
     pub rssi: Option<i16>,
     pub service_uuids: Vec<Uuid>,
-    pub manufacturer_data: HashMap<u16, Vec<u8>>,
+    pub service_data: HashMap<Uuid, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -41,7 +41,7 @@ impl GattProfile {
 pub struct PeripheralOptions {
     pub profile: GattProfile,
     pub local_name: Option<String>,
-    pub manufacturer_data: Option<(u16, Vec<u8>)>,
+    pub service_data: HashMap<Uuid, Vec<u8>>,
 }
 
 impl PeripheralOptions {
@@ -49,12 +49,13 @@ impl PeripheralOptions {
         Self {
             profile,
             local_name: None,
-            manufacturer_data: None,
+            service_data: HashMap::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PeripheralEvent {
     Connected,
     Subscribed,
@@ -75,6 +76,6 @@ pub(crate) enum TaskData {
     Peripheral(Arc<platform::Peripheral>),
     Connection {
         connection: Arc<platform::Connection>,
-        mtu: usize,
+        mtu: u16,
     },
 }
