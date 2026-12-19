@@ -97,7 +97,7 @@ jobs:
           from pathlib import Path
 
           metadata = json.loads(subprocess.check_output([
-              "cargo", "metadata", "--locked", "--format-version", "1",
+              "cargo", "metadata", "--format-version", "1",
               "--filter-platform", "aarch64-linux-android",
               "--manifest-path", "src-tauri/Cargo.toml",
           ], text=True))
