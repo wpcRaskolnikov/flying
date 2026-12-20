@@ -19,7 +19,7 @@ import {
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { useSnackbar } from "../hooks";
+import { useAsyncAction, useSnackbar } from "../hooks";
 
 interface DiscoveredHost {
   name: string;
@@ -30,11 +30,9 @@ interface DiscoveredHost {
 
 function DiscoverPage() {
   const [hosts, setHosts] = useState<DiscoveredHost[]>([]);
-  const [isDiscovering, setIsDiscovering] = useState(false);
   const { showSnackbar } = useSnackbar();
 
-  const handleDiscover = async () => {
-    setIsDiscovering(true);
+  const { pending: isDiscovering, run: handleDiscover } = useAsyncAction(async () => {
     setHosts([]);
 
     try {
@@ -49,10 +47,8 @@ function DiscoverPage() {
     } catch (error) {
       console.error("Failed to discover hosts:", error);
       showSnackbar(`Discovery failed: ${error}`, "error");
-    } finally {
-      setIsDiscovering(false);
     }
-  };
+  });
 
   const handleCopyIp = async (host: DiscoveredHost) => {
     const ipPart = isIpv6(host.ip) ? `[${host.ip}]` : host.ip;

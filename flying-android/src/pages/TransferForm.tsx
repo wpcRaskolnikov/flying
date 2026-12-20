@@ -19,7 +19,7 @@ import SendIcon from "@mui/icons-material/Send";
 import StopIcon from "@mui/icons-material/Stop";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useSnackbar } from "../hooks";
-import type { ConnectionConfig } from "../types";
+import type { ConnectionConfig } from "../contracts/transfer";
 
 interface AddressHistory {
   history: string[];

@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-
   Button,
   CircularProgress,
   Dialog,
@@ -18,23 +17,20 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { platform } from "@tauri-apps/plugin-os";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { useSnackbar } from "../hooks";
+import { useAsyncAction, useSnackbar } from "../../hooks";
 import { getAndroidUpdateUrl } from "./androidUpdate";
-
 
 type InstallStatus = "idle" | "downloading" | "installing" | "restarting";
 
 export default function UpdateSection({ version }: { version: string }) {
   const [update, setUpdate] = useState<Update | null>(null);
-  const [checking, setChecking] = useState(false);
 
   const [status, setStatus] = useState<InstallStatus>("idle");
   const [installed, setInstalled] = useState(false);
   const [progress, setProgress] = useState<number | null>(null);
   const { showSnackbar } = useSnackbar();
 
-  async function checkForUpdate() {
-    setChecking(true);
+  const { pending: checking, run: checkForUpdate } = useAsyncAction(async () => {
     try {
       if (platform() === "android") {
         const url = await getAndroidUpdateUrl(version);
@@ -47,10 +43,8 @@ export default function UpdateSection({ version }: { version: string }) {
       if (!available) showSnackbar("You’re up to date.");
     } catch (err) {
       showSnackbar(`Could not check for updates: ${String(err)}`, "error");
-    } finally {
-      setChecking(false);
     }
-  }
+  });
 
   function dismissUpdate() {
     if (status !== "idle" || !update) return;

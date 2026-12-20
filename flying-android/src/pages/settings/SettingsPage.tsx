@@ -10,17 +10,30 @@ import {
 } from "@mui/material";
 import { Folder as FolderIcon, RestartAlt as ResetIcon } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+
 import { getVersion } from "@tauri-apps/api/app";
 import { platform } from "@tauri-apps/plugin-os";
+import { objects } from "friendly-words";
 import { useAtom } from "jotai";
-import { DEFAULT_PORT, isValidPort, portAtom } from "../store";
-import { useSnackbar } from "../hooks";
-import type { NearbyServiceState, PickedEntity } from "../types";
+import {
+  DEFAULT_PORT,
+  deviceNicknameAtom,
+  isValidPort,
+  nearbyEnabledAtom,
+  portAtom,
+} from "../../store";
+import { useAsyncAction, useSnackbar } from "../../hooks";
+import type { PickedEntity } from "../../contracts/filePicker";
+
 import UpdateSection from "./UpdateSection";
 
-const encoder = new TextEncoder();
+const UTF8_ENCODER = new TextEncoder();
 const NICKNAME_BYTE_LIMIT = 12;
+
+function pickDeviceNickname(): string {
+  const names = objects.filter((name) => UTF8_ENCODER.encode(name).length <= NICKNAME_BYTE_LIMIT);
+  return names[Math.floor(Math.random() * names.length)];
+}
 
 type SettingFieldProps = {
   id: string;
@@ -31,18 +44,19 @@ type SettingFieldProps = {
   numeric?: boolean;
   validate: (value: string) => true | string;
   resetLabel: string;
-  save: (value?: string) => Promise<string>;
+  save: (value: string) => Promise<string>;
+  reset: () => Promise<string>;
 };
 
 function SettingField({
-  id, label, hint, value, disabled, numeric, validate, resetLabel, save,
+  id, label, hint, value, disabled, numeric, validate, resetLabel, save, reset,
 }: SettingFieldProps) {
   const { showSnackbar } = useSnackbar();
   const [resetting, setResetting] = useState(false);
   const {
     register,
     handleSubmit,
-    reset,
+    reset: resetForm,
     formState: { errors, isDirty, isSubmitting },
   } = useForm({
     values: { draft: value },
@@ -51,21 +65,22 @@ function SettingField({
   });
   const { ref, ...input } = register("draft", { validate });
   const busy = disabled || isSubmitting || resetting;
+
   const restoreDefault = async () => {
     setResetting(true);
     try {
-      reset({ draft: await save() });
+      resetForm({ draft: await reset() });
     } catch (error) {
       showSnackbar(`Failed to reset ${label}: ${error}`, "error");
     } finally {
       setResetting(false);
     }
   };
+
   const commit = handleSubmit(async ({ draft }) => {
     const next = numeric ? String(Number(draft)) : draft.trim();
     try {
-      if (next !== value) await save(next);
-      reset({ draft: next });
+      resetForm({ draft: next === value ? value : await save(next) });
     } catch (error) {
       showSnackbar(`Failed to save ${label}: ${error}`, "error");
     }
@@ -79,6 +94,7 @@ function SettingField({
           ({hint})
         </Typography>
       </Typography>
+
       <Stack
         direction="row"
         alignItems="flex-start"
@@ -105,6 +121,7 @@ function SettingField({
             }
           }}
         />
+
         <IconButton
           color="primary"
           title={resetLabel}
@@ -124,70 +141,34 @@ function SettingsPage() {
   const [defaultFolder, setDefaultFolder] = useState<string>("");
   const [port, setPort] = useAtom(portAtom);
   const [version, setVersion] = useState<string>("");
-  const [deviceName, setDeviceName] = useState<string | null>(null);
   const [isAndroid] = useState(() => platform() === "android");
-
-
-  const [nearbyEnabled, setNearbyEnabled] = useState<boolean>(true);
-  const [savingNearby, setSavingNearby] = useState<boolean>(false);
+  const [nearbyEnabled, setNearbyEnabled] = useAtom(nearbyEnabledAtom);
+  const [deviceNickname, setDeviceNickname] = useAtom(deviceNicknameAtom);
   const { showSnackbar } = useSnackbar();
 
-  const loadSettings = async () => {
-    try {
-      const folderPath = await invoke<string>("get_default_folder");
-      setDefaultFolder(folderPath);
-    } catch (error) {
-      console.error("Failed to load settings:", error);
-    }
-
-    try {
-      const nearby = await invoke<NearbyServiceState>("nearby_get_state");
-
-      setDeviceName(nearby.deviceName);
-      setNearbyEnabled(nearby.enabled);
-    } catch (error) {
-      console.error("Failed to load nearby settings:", error);
-    }
-  };
-
   useEffect(() => {
-    const stopped = listen("nearby-stopped", () => setNearbyEnabled(false));
-    loadSettings();
+    void invoke<string>("get_default_folder")
+      .then(setDefaultFolder)
+      .catch((error) => console.error("Failed to load default folder:", error));
+
     getVersion().then(setVersion).catch((error) => {
       console.error("Failed to load app version:", error);
     });
-    return () => {
-      void stopped.then((unlisten) => unlisten());
-    };
   }, []);
 
-  const saveDeviceName = async (name?: string) => {
-    const updated = await invoke<NearbyServiceState>("nearby_update_config",
-      name === undefined ? { resetDeviceName: true } : { deviceName: name },
-    );
-    setDeviceName(updated.deviceName);
-    return updated.deviceName;
-  };
-
-  const handleToggleNearby = async (checked: boolean) => {
-    setNearbyEnabled(checked);
-    setSavingNearby(true);
-    try {
-      const updated = await invoke<NearbyServiceState>("nearby_update_config", {
-        enabled: checked,
-      });
-      setNearbyEnabled(updated.enabled);
-      showSnackbar(
-        checked ? "Nearby discovery enabled" : "Nearby discovery disabled",
-        "success",
-      );
-    } catch (error) {
-      setNearbyEnabled(!checked);
-      showSnackbar(`Failed to toggle Nearby: ${error}`, "error");
-    } finally {
-      setSavingNearby(false);
-    }
-  };
+  const { pending: savingNearby, run: handleToggleNearby } = useAsyncAction(
+    async (nextEnabled: boolean) => {
+      try {
+        const enabled = await setNearbyEnabled(nextEnabled);
+        showSnackbar(
+          enabled ? "Nearby discovery enabled" : "Nearby discovery disabled",
+          "success",
+        );
+      } catch (error) {
+        showSnackbar(`Failed to toggle Nearby: ${error}`, "error");
+      }
+    },
+  );
 
   const handleFolderSelect = async () => {
     try {
@@ -210,10 +191,12 @@ function SettingsPage() {
         <Typography variant="subtitle1" component="h2">
           File Transfer
         </Typography>
+
         <Stack spacing={0.5}>
           <Typography variant="body2" color="text.secondary">
             Default Receive Folder
           </Typography>
+
           <Box sx={{ display: "flex", gap: 1 }}>
             <TextField
               fullWidth
@@ -227,6 +210,7 @@ function SettingsPage() {
               size="small"
               title={defaultFolder}
             />
+
             <IconButton
               color="primary"
               onClick={handleFolderSelect}
@@ -238,7 +222,7 @@ function SettingsPage() {
           </Box>
           {isAndroid && (
             <Typography variant="caption" color="text.secondary">
-              Android saves received files to Download regardless of this selection.
+              Android always saves received files to Download.
             </Typography>
           )}
         </Stack>
@@ -255,9 +239,12 @@ function SettingsPage() {
             }
             resetLabel="Reset port"
             save={async (value) => {
-              const next = value === undefined ? DEFAULT_PORT : Number(value);
-              if (next !== port) await setPort(next);
-              return String(next);
+              await setPort(Number(value));
+              return value;
+            }}
+            reset={async () => {
+              if (port !== DEFAULT_PORT) await setPort(DEFAULT_PORT);
+              return String(DEFAULT_PORT);
             }}
           />
         </Box>
@@ -268,6 +255,7 @@ function SettingsPage() {
           <Typography id="nearby-discovery-label" variant="subtitle1" component="h2">
             Nearby Bluetooth Discovery
           </Typography>
+
           <Switch
             edge="end"
             slotProps={{ input: { "aria-labelledby": "nearby-discovery-label" } }}
@@ -276,19 +264,21 @@ function SettingsPage() {
             onChange={(e) => void handleToggleNearby(e.target.checked)}
           />
         </Stack>
+
         <SettingField
           id="device-nickname"
           label="Device Nickname"
           hint={`max ${NICKNAME_BYTE_LIMIT} bytes`}
-          value={deviceName ?? ""}
-          disabled={savingNearby || deviceName === null}
+          value={deviceNickname ?? ""}
+          disabled={savingNearby || deviceNickname === null}
           validate={(value) => {
             const name = value.trim();
             if (!name) return "Enter a nickname.";
-            return encoder.encode(name).length <= NICKNAME_BYTE_LIMIT || `Use at most ${NICKNAME_BYTE_LIMIT} UTF-8 bytes.`;
+            return UTF8_ENCODER.encode(name).length <= NICKNAME_BYTE_LIMIT || `Use at most ${NICKNAME_BYTE_LIMIT} UTF-8 bytes.`;
           }}
           resetLabel="New nickname"
-          save={saveDeviceName}
+          save={setDeviceNickname}
+          reset={() => setDeviceNickname(pickDeviceNickname())}
         />
       </Stack>
 

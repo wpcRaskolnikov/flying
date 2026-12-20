@@ -73,7 +73,7 @@ pub fn run() {
             nearby::nearby_get_state,
             nearby::nearby_start,
             nearby::nearby_stop,
-            nearby::nearby_update_config,
+            nearby::update_nearby_config,
             nearby::nearby_send_to_peer,
             nearby::nearby_open_overlay_settings,
             nearby::nearby_open_background_settings,

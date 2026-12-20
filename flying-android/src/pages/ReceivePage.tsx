@@ -7,7 +7,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
 import { portAtom } from "../store";
 import { useSnackbar, useInputHistory } from "../hooks";
-import type { ConnectionConfig, TransferStatus, PickedEntity } from "../types";
+import type { PickedEntity } from "../contracts/filePicker";
+import type { ConnectionConfig, TransferStatus } from "../contracts/transfer";
 import TransferForm from "./TransferForm";
 
 function ReceivePage() {

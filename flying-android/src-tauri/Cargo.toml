@@ -36,6 +36,7 @@ anyhow = "1.0.102"
 tauri-plugin-os = "2"
 tauri-plugin-ble = { path = "../plugins/tauri-plugin-ble" }
 rs-matter-transport = "0.5.1"
+
 # Tauri moves BTP futures between Tokio workers, outside the Embassy executor.
 rs-matter-utils = { version = "0.5.1", features = ["send-sync"] }
 embassy-time = { version = "0.5", features = ["generic-queue-16"] }
@@ -52,5 +53,5 @@ tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-android-fs = "24.1.0"
+tauri-plugin-android-fs = "31.0.1"
 tauri-plugin-android-overlay = { path = "../plugins/tauri-plugin-android-overlay" }

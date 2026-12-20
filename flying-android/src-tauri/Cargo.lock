@@ -6791,12 +6791,16 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-android-fs"
-version = "24.2.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "219ea6956b358733e41d00b17b1fe5b5c643fd667c2e2cb8896044e259467b71"
+checksum = "f034d6ec203c7dc5117ac885648c06c7a6fbaf56569a5b4d464f92137c758e25"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
+ "bytemuck",
+ "getrandom 0.4.4",
  "glob",
+ "jni 0.21.1",
+ "libc",
  "percent-encoding",
  "schemars 0.8.22",
  "serde",

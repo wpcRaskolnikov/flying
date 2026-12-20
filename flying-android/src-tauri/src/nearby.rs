@@ -345,18 +345,12 @@ pub async fn nearby_stop(
 }
 
 #[tauri::command]
-pub async fn nearby_update_config(
+pub async fn update_nearby_config(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
     device_name: Option<String>,
-    reset_device_name: Option<bool>,
     enabled: Option<bool>,
 ) -> Result<NearbyServiceState, String> {
-    let device_name = if reset_device_name.unwrap_or(false) {
-        Some(default_device_name())
-    } else {
-        device_name
-    };
     let mut name_changed = false;
     let mut desired_enabled = None;
 

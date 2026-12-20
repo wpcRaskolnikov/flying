@@ -29,14 +29,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { platform } from "@tauri-apps/plugin-os";
-import { useSnackbar } from "../hooks";
-import type {
-  NearbyDeviceKind,
-  NearbyPeerDto,
-  NearbySendStatusEvent,
-  NearbyServiceState,
-  PickedEntity,
-} from "../types";
+import { useAtom, useSetAtom } from "jotai";
+import { useAsyncAction, useSnackbar } from "../hooks";
+import { nearbyPeersAtom, nearbyStateAtom, refreshNearbyStateAtom } from "../store";
+import type { PickedEntity } from "../contracts/filePicker";
+import type { NearbyDeviceKind, NearbyPeerDto, NearbyServiceState } from "../contracts/nearby";
+
+interface NearbySendStatusEvent {
+  deviceId: string;
+  requestId: string;
+  status: "waiting" | "connecting" | "transferring" | "completed" | "rejected" | "error";
+  progress: number | null;
+  channel: string | null;
+  message: string | null;
+}
 
 type NearbyTransfer = {
   status: NearbySendStatusEvent["status"];
@@ -177,16 +183,14 @@ function BackgroundTip({ status }: { status: NearbyServiceState["backgroundStatu
 }
 
 function NearbyPage() {
-  const [serviceState, setServiceState] = useState<NearbyServiceState | null>(
-    null,
-  );
-  const [peers, setPeers] = useState<NearbyPeerDto[]>([]);
+  const [serviceState, setServiceState] = useAtom(nearbyStateAtom);
+  const [peers, setPeers] = useAtom(nearbyPeersAtom);
+  const refreshState = useSetAtom(refreshNearbyStateAtom);
   const [transfers, setTransfers] = useState<Record<string, NearbyTransfer>>(
     {},
   );
   const [selection, setSelection] = useState<PickedEntity | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [starting, setStarting] = useState(false);
+
   const [isDragging, setIsDragging] = useState(false);
   const [hoveredDeviceId, setHoveredDeviceId] = useState<string | null>(null);
   const [isAndroid] = useState(() => {
@@ -199,30 +203,17 @@ function NearbyPage() {
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
 
-  const refreshState = useCallback(async () => {
-    try {
-      const state = await invoke<NearbyServiceState>("nearby_get_state");
-      setServiceState(state);
-      setPeers(state.peers);
-    } catch (error) {
-      console.error("Failed to fetch nearby state:", error);
-    }
-  }, []);
 
-  const handleStartNearby = useCallback(async () => {
-    setStarting(true);
+  const { pending: starting, run: handleStartNearby } = useAsyncAction(async () => {
     try {
       const state = await invoke<NearbyServiceState>("nearby_start");
       setServiceState(state);
-      setPeers(state.peers);
       showSnackbar("Nearby BLE discovery started", "success");
     } catch (error) {
       showSnackbar(`Failed to start Nearby: ${error}`, "error");
       await refreshState();
-    } finally {
-      setStarting(false);
     }
-  }, [refreshState, showSnackbar]);
+  });
 
   const handleOpenOverlaySettings = useCallback(async () => {
     try {
@@ -385,28 +376,27 @@ function NearbyPage() {
         unlisten();
       }
     };
-  }, [isAndroid, refreshState, sendToPeer, showSnackbar]);
+  }, [isAndroid, refreshState, sendToPeer, setPeers, showSnackbar]);
 
-  const pickOrSend = async (kind: "file" | "folder", deviceId?: string) => {
-    setBusy(true);
-    try {
-      const item =
-        (deviceId === undefined ? null : selection) ??
-        (await invoke<PickedEntity | null>(
-          kind === "file" ? "pick_file" : "pick_folder",
-        ));
-      if (!item) return;
+  const { pending: busy, run: pickOrSend } = useAsyncAction(
+    async (kind: "file" | "folder", deviceId?: string) => {
+      try {
+        const item =
+          (deviceId === undefined ? null : selection) ??
+          (await invoke<PickedEntity | null>(
+            kind === "file" ? "pick_file" : "pick_folder",
+          ));
+        if (!item) return;
 
-      setSelection(item);
-      if (deviceId !== undefined) {
-        await sendToPeer(deviceId, item.pathOrUri);
+        setSelection(item);
+        if (deviceId !== undefined) {
+          await sendToPeer(deviceId, item.pathOrUri);
+        }
+      } catch (error) {
+        showSnackbar(`Nearby: ${error}`, "error");
       }
-    } catch (error) {
-      showSnackbar(`Nearby: ${error}`, "error");
-    } finally {
-      setBusy(false);
-    }
-  };
+    },
+  );
 
   const isRunning = serviceState?.running ?? false;
 

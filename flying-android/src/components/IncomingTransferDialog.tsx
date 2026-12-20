@@ -17,22 +17,27 @@ import {
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import prettyBytes from "pretty-bytes";
 import { useSnackbar } from "../hooks";
-import type {
-  IncomingTransferRequest,
-  NearbyReceiveStatusEvent,
-} from "../types";
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unitIdx = 0;
-  while (value >= 1024 && unitIdx < units.length - 1) {
-    value /= 1024;
-    unitIdx += 1;
-  }
-  return `${value.toFixed(unitIdx === 0 ? 0 : 1)} ${units[unitIdx]}`;
+interface IncomingTransferRequest {
+  requestId: string;
+  senderDeviceId: string;
+  senderName: string;
+  senderOs: string;
+  fileName: string;
+  totalSize: number;
+  isFolder: boolean;
+}
+
+interface NearbyReceiveStatusEvent {
+  requestId: string;
+  senderName: string;
+  fileName: string;
+  status: "connecting" | "transferring" | "completed" | "rejected" | "error";
+  progress: number | null;
+  channel: string | null;
+  message: string | null;
 }
 
 function IncomingTransferDialog() {
@@ -123,7 +128,7 @@ function IncomingTransferDialog() {
 
   const displayName = receiveStatus?.fileName ?? request?.fileName ?? "";
   const displaySender = receiveStatus?.senderName ?? request?.senderName ?? "";
-  const formattedSize = request ? formatBytes(request.totalSize) : "";
+  const formattedSize = request ? prettyBytes(request.totalSize, { binary: true }) : "";
   const channelLabel =
     receiveStatus?.channel === "hotspot" ? "Hotspot Direct" : null;
 
