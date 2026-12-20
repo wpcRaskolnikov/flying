@@ -49,6 +49,7 @@ pub fn run() {
         .plugin(nearby_service::init());
 
     builder
+        .manage(nearby::ScanVisibility::default())
         .plugin(tauri_plugin_ble::init())
         .plugin(tauri_plugin_wifi::init())
         .setup(|app| {

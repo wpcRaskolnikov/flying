@@ -128,6 +128,7 @@ mod android {
     enum Action {
         Stop,
         Cancel { request_id: String },
+        Visibility { visible: bool },
     }
 
     pub fn init() -> TauriPlugin<Wry> {
@@ -154,6 +155,9 @@ mod android {
                             }
                             Action::Cancel { request_id } => {
                                 app.state::<NearbyService>().cancel_transfer(&request_id)
+                            }
+                            Action::Visibility { visible } => {
+                                app.state::<crate::nearby::ScanVisibility>().set(visible);
                             }
                         }
                     }

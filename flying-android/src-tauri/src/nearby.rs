@@ -278,6 +278,37 @@ fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: Nea
 // App startup wiring (called once from `src-tauri/src/lib.rs`)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+pub(crate) struct ScanVisibility(watch::Sender<bool>);
+
+impl ScanVisibility {
+    pub(crate) fn set(&self, visible: bool) {
+        self.0.send_if_modified(|current| {
+            let changed = *current != visible;
+            *current = visible;
+            changed
+        });
+    }
+}
+
+#[cfg(desktop)]
+async fn watch_window_visibility(app: AppHandle, mut running: watch::Receiver<bool>) {
+    let visibility = app.state::<ScanVisibility>();
+    while running.wait_for(|running| *running).await.is_ok() {
+        while *running.borrow_and_update() {
+            // Minimize and hide do not have a portable Tauri window event.
+            visibility.set(app.webview_windows().values().any(|window| {
+                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+            }));
+            tokio::select! {
+                _ = running.changed() => (),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => (),
+            }
+        }
+        visibility.set(false);
+    }
+}
+
 pub fn setup(app: &AppHandle) {
     let state = Arc::new(NearbyState::new(app));
     app.manage(state.clone());
@@ -305,6 +336,11 @@ pub fn setup(app: &AppHandle) {
         }
     });
 
+    #[cfg(desktop)]
+    tauri::async_runtime::spawn(watch_window_visibility(
+        app.clone(),
+        state.running.subscribe(),
+    ));
     tauri::async_runtime::spawn(watch_ble_recovery(app.clone(), state));
 }
 
@@ -580,44 +616,103 @@ async fn start_ble(
         .start_peripheral(options)
         .await
         .map_err(|e| e.to_string())?;
-    let mut scan = ble
-        .start_scan(&[identity::SERVICE])
-        .await
-        .map_err(|e| e.to_string())?;
     let (stop, stopped) = oneshot::channel();
+    let (stop_scan, scan_stopped) = oneshot::channel();
     let app = app.clone();
     let state = state.clone();
     state.running.send_replace(true);
     #[cfg(target_os = "android")]
     app.state::<NearbyService>().set_listening(true);
     let _ = app.emit("nearby-availability-changed", ());
-    info!("Nearby BLE discovery and BTP signaling started");
+    info!("Nearby BLE advertising and BTP signaling started");
     let task = tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _ = stopped => (),
-            _ = async {
-                while let Some(report) = scan.recv().await {
-                    let peer = identity::peer(report);
-                    upsert_tracked_peer(&mut state.peers.lock().unwrap(), peer);
-                    let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
-                }
-            } => (),
-            _ = btp::serve(&mut server, |channel| {
-                tauri::async_runtime::spawn(handle_inbound_signal(app.clone(), state.clone(), channel));
-            }) => (),
-        }
-        state.running.send_replace(false);
-        #[cfg(target_os = "android")]
-        app.state::<NearbyService>().set_listening(false);
+        let serve = async {
+            tokio::select! {
+                _ = stopped => (),
+                _ = btp::serve(&mut server, |channel| {
+                    tauri::async_runtime::spawn(handle_inbound_signal(app.clone(), state.clone(), channel));
+                }) => (),
+            }
+            let _ = stop_scan.send(());
+            state.running.send_replace(false);
+            #[cfg(target_os = "android")]
+            app.state::<NearbyService>().set_listening(false);
+            server.stop().await.map_err(|e| e.to_string())
+        };
+        let (scan, server) = tokio::join!(scan_when_visible(&app, &state, scan_stopped), serve);
         state.peers.lock().unwrap().clear();
         let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
-        let (scan, server) = tokio::join!(scan.stop(), server.stop());
-        let result = scan.and(server).map_err(|e| e.to_string());
+        let result = scan.and(server);
         *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
         let _ = app.emit("nearby-availability-changed", ());
         result
     });
     Ok(Discovery { stop, task })
+}
+
+async fn scan_when_visible(
+    app: &AppHandle,
+    state: &NearbyState,
+    mut stopped: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    enum ScanExit {
+        Stopped,
+        Hidden,
+        Ended,
+    }
+
+    let mut visibility = app.state::<ScanVisibility>().0.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => return Ok(()),
+            visible = visibility.wait_for(|visible| *visible) => {
+                if visible.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+
+        match app.ble().start_scan(&[identity::SERVICE]).await {
+            Ok(mut scan) => {
+                let exit = tokio::select! {
+                    biased;
+                    _ = &mut stopped => ScanExit::Stopped,
+                    _ = visibility.wait_for(|visible| !*visible) => ScanExit::Hidden,
+                    _ = async {
+                        while let Some(report) = scan.recv().await {
+                            let peer = identity::peer(report);
+                            upsert_tracked_peer(&mut state.peers.lock().unwrap(), peer);
+                            let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
+                        }
+                    } => ScanExit::Ended,
+                };
+                let result = scan.stop().await;
+                match exit {
+                    ScanExit::Stopped => return result.map_err(|e| e.to_string()),
+                    ScanExit::Hidden => {
+                        if let Err(e) = result {
+                            warn!("Could not stop Nearby BLE scan: {e}");
+                        }
+                        continue;
+                    }
+                    ScanExit::Ended => match result {
+                        Ok(()) => warn!("Nearby BLE scan ended unexpectedly"),
+                        Err(e) => warn!("Nearby BLE scan failed: {e}"),
+                    },
+                }
+            }
+            Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
+        }
+
+        // A scan error must not shut down advertising or trigger a tight restart loop.
+        tokio::select! {
+            biased;
+            _ = &mut stopped => return Ok(()),
+            _ = visibility.wait_for(|visible| !*visible) => (),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+        }
+    }
 }
 
 async fn stop_ble_internal(app: &AppHandle, state: &Arc<NearbyState>) -> Result<(), String> {

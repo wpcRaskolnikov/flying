@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -39,11 +40,23 @@ class NearbyActions {
     ]
 )
 class NearbyServicePlugin(private val activity: Activity) : Plugin(activity) {
+    private val visibilityObserver = LifecycleEventObserver { _, event ->
+        val visible = when (event) {
+            Lifecycle.Event.ON_START -> true
+            Lifecycle.Event.ON_STOP -> false
+            else -> return@LifecycleEventObserver
+        }
+        NearbyService.actions?.send(JSObject().put("action", "visibility").put("visible", visible))
+    }
+
     @Command
     fun configure(invoke: Invoke) {
         val actions = invoke.parseArgs(NearbyActions::class.java)
         activity.runOnUiThread {
-            if (!activity.isDestroyed) NearbyService.actions = actions.handler
+            if (!activity.isDestroyed) {
+                NearbyService.actions = actions.handler
+                (activity as AppCompatActivity).lifecycle.addObserver(visibilityObserver)
+            }
             invoke.resolve()
         }
     }
