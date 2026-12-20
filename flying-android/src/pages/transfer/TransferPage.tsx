@@ -4,18 +4,18 @@ import Stack from "@mui/material/Stack";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
-import ReceivePage from "./ReceivePage";
-import SendPage from "./SendPage";
+import ReceivePanel from "./ReceivePanel";
+import SendPanel from "./SendPanel";
 
-const directions = [
-  { id: "send", label: "Send", panel: <SendPage /> },
-  { id: "receive", label: "Receive", panel: <ReceivePage /> },
+const TRANSFER_PANELS = [
+  { id: "send", label: "Send", panel: <SendPanel /> },
+  { id: "receive", label: "Receive", panel: <ReceivePanel /> },
 ] as const;
 
-type Direction = (typeof directions)[number]["id"];
+type PanelId = (typeof TRANSFER_PANELS)[number]["id"];
 
 function TransferPage() {
-  const [direction, setDirection] = useState<Direction>("send");
+  const [activePanelId, setActivePanelId] = useState<PanelId>("send");
 
   return (
     <Stack spacing={2}>
@@ -29,18 +29,19 @@ function TransferPage() {
         }}
       >
         <Typography variant="h6" component="h1">File Transfer</Typography>
+
         <ToggleButtonGroup
           aria-label="Transfer direction"
           exclusive
           size="small"
           color="primary"
-          value={direction}
-          onChange={(_event, value: Direction | null) => {
-            if (value !== null) setDirection(value);
+          value={activePanelId}
+          onChange={(_event, value: PanelId | null) => {
+            if (value !== null) setActivePanelId(value);
           }}
           sx={{ bgcolor: "background.paper" }}
         >
-          {directions.map(({ id, label }) => (
+          {TRANSFER_PANELS.map(({ id, label }) => (
             <ToggleButton
               key={id}
               aria-controls={`transfer-${id}-panel`}
@@ -53,13 +54,13 @@ function TransferPage() {
         </ToggleButtonGroup>
       </Box>
 
-      {directions.map(({ id, label, panel }) => (
+      {TRANSFER_PANELS.map(({ id, label, panel }) => (
         <Box
           key={id}
           component="section"
           id={`transfer-${id}-panel`}
           aria-label={`${label} file`}
-          hidden={direction !== id}
+          hidden={activePanelId !== id}
         >
           {panel}
         </Box>

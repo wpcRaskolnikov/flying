@@ -119,7 +119,7 @@ export default function UpdateSection({ version }: { version: string }) {
         fullWidth
         maxWidth="sm"
       >
-        <DialogTitle>Flying v{update?.version} is available</DialogTitle>
+        <DialogTitle>Version {update?.version} is available</DialogTitle>
         <DialogContent>
           <Stack spacing={2}>
             <Typography sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
@@ -145,7 +145,7 @@ export default function UpdateSection({ version }: { version: string }) {
         <DialogActions>
           <Button onClick={update ? () => closeUpdate(update) : undefined} disabled={busy}>Later</Button>
           <Button variant="contained" onClick={installUpdate} disabled={busy}>
-            Update and restart
+            Update & restart
           </Button>
         </DialogActions>
       </Dialog>
