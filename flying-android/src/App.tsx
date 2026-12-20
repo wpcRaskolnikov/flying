@@ -26,11 +26,11 @@ import { SnackbarProvider } from "./hooks";
 import IncomingTransferDialog from "./components/IncomingTransferDialog";
 
 const tabs = [
-  { label: "Discover", icon: <SearchIcon />, component: <DiscoverPage /> },
-  { label: "Transfer", icon: <TransferIcon />, component: <TransferPage /> },
-  { label: "Collab", icon: <EditIcon />, component: <CollabEditPage /> },
-  { label: "Nearby", icon: <RadarIcon />, component: <NearbyPage /> },
-  { label: "Settings", icon: <SettingsIcon />, component: <SettingsPage /> },
+  { label: "Discover", icon: <SearchIcon />, component: DiscoverPage },
+  { label: "Transfer", icon: <TransferIcon />, component: TransferPage },
+  { label: "Collab", icon: <EditIcon />, component: CollabEditPage },
+  { label: "Nearby", icon: <RadarIcon />, component: NearbyPage },
+  { label: "Settings", icon: <SettingsIcon />, component: SettingsPage },
 ];
 
 const theme = createTheme({
@@ -67,9 +67,9 @@ function App() {
               pb: 7,
             }}
           >
-            {tabs.map((tab, index) => (
+            {tabs.map(({ component: Page }, index) => (
               <Box key={index} hidden={currentTab !== index}>
-                {tab.component}
+                <Page active={currentTab === index} />
               </Box>
             ))}
           </Box>

@@ -37,8 +37,9 @@ const KEY_DEVICE_ID: &str = "nearby_device_id";
 const KEY_DEVICE_NAME: &str = "nearby_device_name";
 const KEY_NEARBY_ENABLED: &str = "nearby_enabled";
 
-const PEER_TTL: Duration = Duration::from_secs(15);
-const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(3);
+const PEER_TTL: Duration = Duration::from_secs(30);
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_READY_WAIT_TIMEOUT: Duration =
     hotspot::HOST_TIMEOUT.saturating_add(Duration::from_secs(10));
@@ -709,8 +710,7 @@ async fn scan_when_visible(
         tokio::select! {
             biased;
             _ = &mut stopped => return Ok(()),
-            _ = visibility.wait_for(|visible| !*visible) => (),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+            _ = tokio::time::sleep(SCAN_RETRY_DELAY) => (),
         }
     }
 }

@@ -8,13 +8,13 @@ import ReceivePanel from "./ReceivePanel";
 import SendPanel from "./SendPanel";
 
 const TRANSFER_PANELS = [
-  { id: "send", label: "Send", panel: <SendPanel /> },
-  { id: "receive", label: "Receive", panel: <ReceivePanel /> },
+  { id: "send", label: "Send", panel: SendPanel },
+  { id: "receive", label: "Receive", panel: ReceivePanel },
 ] as const;
 
 type PanelId = (typeof TRANSFER_PANELS)[number]["id"];
 
-function TransferPage() {
+function TransferPage({ active }: { active: boolean }) {
   const [activePanelId, setActivePanelId] = useState<PanelId>("send");
 
   return (
@@ -54,7 +54,7 @@ function TransferPage() {
         </ToggleButtonGroup>
       </Box>
 
-      {TRANSFER_PANELS.map(({ id, label, panel }) => (
+      {TRANSFER_PANELS.map(({ id, label, panel: Panel }) => (
         <Box
           key={id}
           component="section"
@@ -62,7 +62,7 @@ function TransferPage() {
           aria-label={`${label} file`}
           hidden={activePanelId !== id}
         >
-          {panel}
+          <Panel active={active && activePanelId === id} />
         </Box>
       ))}
     </Stack>

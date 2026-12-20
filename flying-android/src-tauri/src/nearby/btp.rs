@@ -10,7 +10,8 @@ use tokio::{sync::mpsc, time::timeout};
 // SimpleBLE identifiers are not necessarily MAC addresses. Each Btp has a
 // single peer, so it only needs a stable nonzero local routing key.
 const PEER: BtAddr = BtAddr([0, 0, 0, 0, 0, 1]);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const GATT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const BTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Channel {
     tx: mpsc::Sender<Vec<u8>>,
@@ -98,7 +99,7 @@ async fn drive(
         }
         Gatt::Server { .. } => None,
     };
-    let handshake = tokio::time::sleep(CONNECT_TIMEOUT);
+    let handshake = tokio::time::sleep(BTP_TIMEOUT);
     tokio::pin!(handshake);
     let mut segment = [0; 512];
     let mut message = [0; MAX_RX_PACKET_SIZE];
@@ -113,7 +114,7 @@ async fn drive(
             if len == 0 {
                 break;
             }
-            timeout(CONNECT_TIMEOUT, gatt.transmit(segment[..len].to_vec()))
+            timeout(BTP_TIMEOUT, gatt.transmit(segment[..len].to_vec()))
                 .await
                 .map_err(|_| "BLE GATT send timed out".to_string())??;
         }
@@ -144,7 +145,7 @@ pub(super) async fn connect<T>(
     exchange: impl AsyncFnOnce(Channel) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut link = timeout(
-        CONNECT_TIMEOUT,
+        GATT_CONNECT_TIMEOUT,
         app.ble().connect(address, identity::profile()),
     )
     .await

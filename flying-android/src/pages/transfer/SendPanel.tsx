@@ -6,8 +6,6 @@ import {
 import {
   Autorenew as AutorenewIcon,
   ContentCopy as CopyIcon,
-  InsertDriveFile as FileIcon,
-  Folder as FolderIcon,
   Send as SendIcon,
   Stop as StopIcon,
 } from "@mui/icons-material";
@@ -15,17 +13,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
+import FileSelectionField from "../../components/FileSelectionField";
 import { portAtom } from "../../store";
 import { useSnackbar } from "../../hooks";
+import { useFileDrop } from "../../hooks/useFileDrop";
 import type { PickedEntity } from "../../contracts/filePicker";
 import type { ConnectionConfig, TransferStatus } from "../../contracts/transfer";
 import AddressInput from "./AddressInput";
 import { useAddressHistory } from "./useAddressHistory";
 import { usePassword } from "./usePassword";
 
-function SendPanel() {
-  const [selectedFile, setSelectedFile] = useState<string>("");
-  const [selectedFileName, setSelectedFileName] = useState<string>("");
+function SendPanel({ active }: { active: boolean }) {
+  const [selection, setSelection] = useState<PickedEntity | null>(null);
   const { password, setPassword, generatePassword, copyPassword } = usePassword();
   const [config, setConfig] = useState<ConnectionConfig>({ mode: "connect", connectIp: "" });
   const connectIpHistory = useAddressHistory("connectIp");
@@ -33,6 +32,7 @@ function SendPanel() {
   const [isSending, setIsSending] = useState(false);
   const [status, setStatus] = useState("");
   const [progress, setProgress] = useState(0);
+  const { isDragging } = useFileDrop(active && !isSending, setSelection);
 
   const { showSnackbar } = useSnackbar();
   const port = useAtomValue(portAtom);
@@ -90,10 +90,7 @@ function SendPanel() {
   const handleFileSelect = async () => {
     try {
       const result = await invoke<PickedEntity | null>("pick_file");
-      if (result) {
-        setSelectedFile(result.pathOrUri);
-        setSelectedFileName(result.name);
-      }
+      if (result) setSelection(result);
     } catch (error) {
       console.error("Failed to select file:", error);
       showSnackbar("Failed to select file", "error");
@@ -103,10 +100,7 @@ function SendPanel() {
   const handleFolderSelect = async () => {
     try {
       const result = await invoke<PickedEntity | null>("pick_folder");
-      if (result) {
-        setSelectedFile(result.pathOrUri);
-        setSelectedFileName(result.name);
-      }
+      if (result) setSelection(result);
     } catch (error) {
       console.error("Failed to select folder:", error);
       showSnackbar("Failed to select folder", "error");
@@ -114,7 +108,7 @@ function SendPanel() {
   };
 
   const handleSend = async () => {
-    if (!selectedFile) {
+    if (!selection) {
       showSnackbar("Please select a file", "error");
       return;
     }
@@ -159,7 +153,7 @@ function SendPanel() {
 
       setIsSending(true);
       await invoke("send_file", {
-        fileUri: selectedFile,
+        fileUri: selection.pathOrUri,
         password: sendPassword,
         config,
         port,
@@ -185,39 +179,14 @@ function SendPanel() {
 
   return (
     <Stack spacing={2}>
-      <Box sx={{ display: "flex", gap: 1 }}>
-        <TextField
-          fullWidth
-          label="File or Folder to Send"
-          placeholder="Select file or folder"
-          value={selectedFileName}
-          slotProps={{
-            input: {
-              readOnly: true,
-            },
-          }}
-          disabled={isSending}
-          title={selectedFileName}
-        />
-        <IconButton
-          color="primary"
-          onClick={handleFileSelect}
-          disabled={isSending}
-          size="medium"
-          title="Select file"
-        >
-          <FileIcon />
-        </IconButton>
-        <IconButton
-          color="primary"
-          onClick={handleFolderSelect}
-          disabled={isSending}
-          size="medium"
-          title="Select folder"
-        >
-          <FolderIcon />
-        </IconButton>
-      </Box>
+      <FileSelectionField
+        selection={selection}
+        disabled={isSending}
+        dropActive={isDragging}
+        onSelectFile={handleFileSelect}
+        onSelectFolder={handleFolderSelect}
+        onClear={() => setSelection(null)}
+      />
 
       <Box sx={{ display: "flex", gap: 1 }}>
         <TextField

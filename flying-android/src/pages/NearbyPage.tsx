@@ -9,28 +9,25 @@ import {
   CircularProgress,
   IconButton,
   LinearProgress,
-  Paper,
   Stack,
   Typography,
 } from "@mui/material";
 import {
   Bluetooth as BluetoothIcon,
   BluetoothSearching as BluetoothSearchingIcon,
-  Close as CloseIcon,
-
   DevicesOther as DeviceIcon,
-  FolderOpen as FolderIcon,
-  InsertDriveFile as FileIcon,
   Layers as OverlayIcon,
   Refresh as RefreshIcon,
   Smartphone as MobileIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
+import type { PhysicalPosition } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { platform } from "@tauri-apps/plugin-os";
 import { useAtom, useSetAtom } from "jotai";
+import FileSelectionField from "../components/FileSelectionField";
 import { useAsyncAction, useSnackbar } from "../hooks";
+import { useFileDrop } from "../hooks/useFileDrop";
 import { nearbyPeersAtom, nearbyStateAtom, refreshNearbyStateAtom } from "../store";
 import type { PickedEntity } from "../contracts/filePicker";
 import type { NearbyDeviceKind, NearbyPeerDto, NearbyServiceState } from "../contracts/nearby";
@@ -56,12 +53,6 @@ const deviceIcons: Record<NearbyDeviceKind, typeof DeviceIcon> = {
   mobile: MobileIcon,
   unknown: DeviceIcon,
 };
-
-function basenameFromPath(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
-  const idx = normalized.lastIndexOf("/");
-  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
-}
 
 function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   const labels: Record<NearbyTransfer["status"], string> = {
@@ -182,7 +173,7 @@ function BackgroundTip({ status }: { status: NearbyServiceState["backgroundStatu
   );
 }
 
-function NearbyPage() {
+function NearbyPage({ active }: { active: boolean }) {
   const [serviceState, setServiceState] = useAtom(nearbyStateAtom);
   const [peers, setPeers] = useAtom(nearbyPeersAtom);
   const refreshState = useSetAtom(refreshNearbyStateAtom);
@@ -191,8 +182,7 @@ function NearbyPage() {
   );
   const [selection, setSelection] = useState<PickedEntity | null>(null);
 
-  const [isDragging, setIsDragging] = useState(false);
-  const [hoveredDeviceId, setHoveredDeviceId] = useState<string | null>(null);
+
   const [isAndroid] = useState(() => {
     try {
       return platform() === "android";
@@ -233,6 +223,33 @@ function NearbyPage() {
       }
     },
     [showSnackbar],
+  );
+
+  const getDropTarget = useCallback((position: PhysicalPosition) => {
+    const dpr = window.devicePixelRatio || 1;
+    const x = position.x / dpr;
+    const y = position.y / dpr;
+    for (const [deviceId, card] of Object.entries(cardRefs.current)) {
+      if (!card) continue;
+      const rect = card.getBoundingClientRect();
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        return deviceId;
+      }
+    }
+    return null;
+  }, []);
+
+  const handleFileDrop = useCallback(
+    (item: PickedEntity, deviceId: string | null) => {
+      setSelection(item);
+      if (deviceId !== null) void sendToPeer(deviceId, item.pathOrUri);
+    },
+    [sendToPeer],
+  );
+  const { isDragging, targetId: hoveredDeviceId } = useFileDrop(
+    active,
+    handleFileDrop,
+    getDropTarget,
   );
 
   useEffect(() => {
@@ -285,82 +302,6 @@ function NearbyPage() {
       else unlisten();
     });
 
-    // Desktop drag-and-drop support onto window or specific peer card
-    try {
-      const webview = getCurrentWebview();
-      webview
-        .onDragDropEvent((event) => {
-          if (!active) return;
-          const payload = event.payload;
-          if (payload.type === "enter" || payload.type === "over") {
-            setIsDragging(true);
-            const pos = payload.position;
-            const dpr = window.devicePixelRatio || 1;
-            const x = pos.x / dpr;
-            const y = pos.y / dpr;
-            let hitId: string | null = null;
-            for (const [devId, el] of Object.entries(cardRefs.current)) {
-              if (!el) continue;
-              const rect = el.getBoundingClientRect();
-              if (
-                x >= rect.left &&
-                x <= rect.right &&
-                y >= rect.top &&
-                y <= rect.bottom
-              ) {
-                hitId = devId;
-                break;
-              }
-            }
-            setHoveredDeviceId(hitId);
-          } else if (payload.type === "leave") {
-            setIsDragging(false);
-            setHoveredDeviceId(null);
-          } else if (payload.type === "drop") {
-            setIsDragging(false);
-            const targetId = (() => {
-              const pos = payload.position;
-              const dpr = window.devicePixelRatio || 1;
-              const x = pos.x / dpr;
-              const y = pos.y / dpr;
-              for (const [devId, el] of Object.entries(cardRefs.current)) {
-                if (!el) continue;
-                const rect = el.getBoundingClientRect();
-                if (
-                  x >= rect.left &&
-                  x <= rect.right &&
-                  y >= rect.top &&
-                  y <= rect.bottom
-                ) {
-                  return devId;
-                }
-              }
-              return null;
-            })();
-            setHoveredDeviceId(null);
-
-            const firstPath = payload.paths?.[0];
-            if (!firstPath) return;
-            const entity: PickedEntity = {
-              pathOrUri: firstPath,
-              name: basenameFromPath(firstPath),
-            };
-            setSelection(entity);
-            if (targetId) {
-              void sendToPeer(targetId, entity.pathOrUri);
-            }
-          }
-        })
-        .then((unlisten) => {
-          if (active) unlisteners.push(unlisten);
-          else unlisten();
-        })
-        .catch(() => {
-          // Ignore on platforms where drag-drop events aren't supported
-        });
-    } catch {
-      // Ignore if webview API is unavailable
-    }
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
@@ -376,7 +317,7 @@ function NearbyPage() {
         unlisten();
       }
     };
-  }, [isAndroid, refreshState, sendToPeer, setPeers, showSnackbar]);
+  }, [isAndroid, refreshState, setPeers, showSnackbar]);
 
   const { pending: busy, run: pickOrSend } = useAsyncAction(
     async (kind: "file" | "folder", deviceId?: string) => {
@@ -513,56 +454,14 @@ function NearbyPage() {
         <BackgroundTip status={serviceState.backgroundStatus} />
       )}
 
-      <Paper
-        variant="outlined"
-        sx={{
-          p: 2,
-          borderStyle: isDragging && !hoveredDeviceId ? "dashed" : "solid",
-          borderColor:
-            isDragging && !hoveredDeviceId ? "primary.main" : "divider",
-          bgcolor:
-            isDragging && !hoveredDeviceId ? "action.hover" : "background.paper",
-        }}
-      >
-        <Stack spacing={1}>
-          <Stack direction="row" spacing={1} alignItems="center">
-            <Typography noWrap title={selection?.name} sx={{ flex: 1 }}>
-              {selection?.name ??
-                (isDragging
-                  ? "Drop file here to select…"
-                  : "No file or folder selected")}
-            </Typography>
-            {selection && (
-              <IconButton
-                aria-label="Clear selection"
-                size="small"
-                disabled={busy}
-                onClick={() => setSelection(null)}
-              >
-                <CloseIcon fontSize="small" />
-              </IconButton>
-            )}
-          </Stack>
-          <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
-            <Button
-              variant="outlined"
-              startIcon={<FileIcon />}
-              disabled={busy}
-              onClick={() => pickOrSend("file")}
-            >
-              Select file
-            </Button>
-            <Button
-              variant="outlined"
-              startIcon={<FolderIcon />}
-              disabled={busy}
-              onClick={() => pickOrSend("folder")}
-            >
-              Select folder
-            </Button>
-          </Stack>
-        </Stack>
-      </Paper>
+      <FileSelectionField
+        selection={selection}
+        disabled={busy}
+        dropActive={isDragging && hoveredDeviceId === null}
+        onSelectFile={() => pickOrSend("file")}
+        onSelectFolder={() => pickOrSend("folder")}
+        onClear={() => setSelection(null)}
+      />
 
       <Stack spacing={1}>
         <Typography variant="subtitle1" component="h2">
