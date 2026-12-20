@@ -24,9 +24,8 @@ type InstallStatus = "idle" | "downloading" | "installing" | "restarting";
 
 export default function UpdateSection({ version }: { version: string }) {
   const [update, setUpdate] = useState<Update | null>(null);
-
   const [status, setStatus] = useState<InstallStatus>("idle");
-  const [installed, setInstalled] = useState(false);
+
   const [progress, setProgress] = useState<number | null>(null);
   const { showSnackbar } = useSnackbar();
 
@@ -38,6 +37,7 @@ export default function UpdateSection({ version }: { version: string }) {
         else showSnackbar("You’re up to date.");
         return;
       }
+
       const available = await check();
       setUpdate(available);
       if (!available) showSnackbar("You’re up to date.");
@@ -46,47 +46,44 @@ export default function UpdateSection({ version }: { version: string }) {
     }
   });
 
-  function dismissUpdate() {
-    if (status !== "idle" || !update) return;
+  function closeUpdate(update: Update) {
     void update.close().catch(console.error);
     setUpdate(null);
-    setInstalled(false);
   }
 
   async function installUpdate() {
     if (!update || status !== "idle") return;
     setProgress(null);
-    let applied = installed;
+    setStatus("downloading");
+
     try {
-      if (!applied) {
-        setStatus("downloading");
-        let total = 0;
-        let downloaded = 0;
-        await update.downloadAndInstall((event) => {
-          if (event.event === "Started") {
-            total = event.data.contentLength ?? 0;
-            setProgress(total > 0 ? 0 : null);
-          } else if (event.event === "Progress") {
-            downloaded += event.data.chunkLength;
-            if (total > 0) setProgress(Math.min(100, (downloaded / total) * 100));
-          } else {
-            setStatus("installing");
-            setProgress(null);
-          }
-        });
-        applied = true;
-        setInstalled(true);
-      }
-      setStatus("restarting");
+      let total = 0;
+      let downloaded = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          setProgress(total > 0 ? 0 : null);
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) setProgress(Math.min(100, (downloaded / total) * 100));
+        } else {
+          setStatus("installing");
+          setProgress(null);
+        }
+      });
+    } catch (err) {
+      setStatus("idle");
+      showSnackbar(`Could not install the update: ${String(err)}`, "error");
+      return;
+    }
+
+    setStatus("restarting");
+    try {
       await relaunch();
     } catch (err) {
-      showSnackbar(
-        applied
-          ? `Update installed, but restart failed. You can restart Flying manually. ${String(err)}`
-          : `Could not install the update: ${String(err)}`,
-        "error",
-      );
+      showSnackbar(`Update installed, but restart failed. Please restart Flying manually. ${String(err)}`, "error");
     } finally {
+      closeUpdate(update);
       setStatus("idle");
     }
   }
@@ -99,8 +96,8 @@ export default function UpdateSection({ version }: { version: string }) {
         <Typography variant="body1" color="text.secondary">
           Flying{version && ` v${version}`}
         </Typography>
+
         <Tooltip title={checking ? "Checking for updates…" : "Check for updates"}>
-          <span>
             <IconButton
               color="primary"
               aria-label={checking ? "Checking for updates" : "Check for updates"}
@@ -113,11 +110,15 @@ export default function UpdateSection({ version }: { version: string }) {
                 <UpdateIcon />
               )}
             </IconButton>
-          </span>
         </Tooltip>
       </Stack>
 
-      <Dialog open={update !== null} onClose={dismissUpdate} fullWidth maxWidth="sm">
+      <Dialog
+        open={update !== null}
+        onClose={!busy && update ? () => closeUpdate(update) : undefined}
+        fullWidth
+        maxWidth="sm"
+      >
         <DialogTitle>Flying v{update?.version} is available</DialogTitle>
         <DialogContent>
           <Stack spacing={2}>
@@ -138,13 +139,13 @@ export default function UpdateSection({ version }: { version: string }) {
                 />
               </Stack>
             )}
-
           </Stack>
         </DialogContent>
+
         <DialogActions>
-          <Button onClick={dismissUpdate} disabled={busy}>{installed ? "Close" : "Later"}</Button>
+          <Button onClick={update ? () => closeUpdate(update) : undefined} disabled={busy}>Later</Button>
           <Button variant="contained" onClick={installUpdate} disabled={busy}>
-            {installed ? "Restart" : "Update and restart"}
+            Update and restart
           </Button>
         </DialogActions>
       </Dialog>

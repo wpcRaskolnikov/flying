@@ -85,8 +85,8 @@ jobs:
           ndk-version: r29
           link-to-sdk: true
 
-      # android-fs 24.2.2 still uses kotlinOptions.jvmTarget, which Kotlin 2.4 rejects.
-      - name: Patch android-fs Kotlin compiler options
+      # android-fs 31.0.1 needs two compatibility fixes for Kotlin 2.4.
+      - name: Patch android-fs for Kotlin 2.4
         if: matrix.mobile == 'android'
         working-directory: ./flying-android
         shell: bash
@@ -122,6 +122,18 @@ jobs:
               print(f"Already patched: {build_file}")
           else:
               raise SystemExit(f"Unexpected Gradle configuration; review the android-fs workaround: {build_file}")
+
+          provider_file = build_file.parent / "src/main/java/AFCustomFileProvider.kt"
+          source = provider_file.read_text()
+          old_row = "                }.toTypedArray()\n            )\n\n            return cursor"
+          new_row = old_row.replace("toTypedArray()", "toTypedArray<Any?>()")
+          if source.count(old_row) == 1:
+              provider_file.write_text(source.replace(old_row, new_row, 1))
+              print(f"Patched {provider_file}")
+          elif source.count(new_row) == 1:
+              print(f"Already patched: {provider_file}")
+          else:
+              raise SystemExit(f"Unexpected cursor row; review the android-fs workaround: {provider_file}")
           PY
 
       - name: setup Android signing
