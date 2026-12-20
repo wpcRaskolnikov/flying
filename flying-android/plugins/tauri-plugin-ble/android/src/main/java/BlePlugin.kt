@@ -10,8 +10,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.util.Log
+import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -220,6 +222,36 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
         mapOf("hasAdapter" to (current != null), "enabled" to (current?.state == BluetoothAdapter.STATE_ON))
     }
 
+    private var enableRequest: Invoke? = null
+
+    @Command
+    fun requestEnable(invoke: Invoke) {
+        activity.runOnUiThread {
+            if (enableRequest != null || activity.isFinishing || activity.isDestroyed) {
+                invoke.reject("Cannot request Bluetooth enablement now", "PLATFORM")
+                return@runOnUiThread
+            }
+            enableRequest = invoke
+            try {
+                val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                startActivityForResult(invoke, intent, ::onEnableResult.name)
+            } catch (error: RuntimeException) {
+                enableRequest = null
+                val code = if (error is SecurityException) "PERMISSION_DENIED" else "PLATFORM"
+                invoke.reject(error.message ?: "Could not request Bluetooth activation", code)
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun onEnableResult(invoke: Invoke, result: ActivityResult) {
+        if (enableRequest !== invoke) return
+        enableRequest = null
+        command(invoke) {
+            result.resultCode == Activity.RESULT_OK && adapter?.state == BluetoothAdapter.STATE_ON
+        }
+    }
+
     private fun start(invoke: Invoke, task: Task) {
         // Register before dispatch so cancellation during startup can find the task.
         tasks[task.id] = task
@@ -290,6 +322,8 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onDestroy(activity: AppCompatActivity) {
         if (activity !== this.activity) return
+        enableRequest?.reject("Activity destroyed", "PLATFORM")
+        enableRequest = null
         runCatching { context.unregisterReceiver(stateReceiver) }
         runBlocking {
             withTimeoutOrNull(timeMillis = 2_000) {

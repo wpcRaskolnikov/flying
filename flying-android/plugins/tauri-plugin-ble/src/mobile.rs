@@ -124,6 +124,10 @@ impl<R: Runtime> Backend<R> {
         self.invoke("capabilities", ()).await
     }
 
+    pub(crate) async fn request_enable(&self) -> Result<bool> {
+        self.invoke("requestEnable", ()).await
+    }
+
     pub(crate) async fn scan(
         &self,
         ctx: Context,

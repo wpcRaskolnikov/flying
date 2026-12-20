@@ -7,17 +7,22 @@ import {
   CardActionArea,
   Chip,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   IconButton,
   LinearProgress,
   Stack,
   Typography,
 } from "@mui/material";
 import {
+  BatteryStd as BatteryIcon,
   Bluetooth as BluetoothIcon,
   BluetoothSearching as BluetoothSearchingIcon,
   DevicesOther as DeviceIcon,
   Layers as OverlayIcon,
-  Refresh as RefreshIcon,
   Smartphone as MobileIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
@@ -96,82 +101,6 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
   );
 }
 
-const BACKGROUND_TIP_DISMISSED = "nearby:background-tip-dismissed:v1";
-
-function BackgroundTip({ status }: { status: NearbyServiceState["backgroundStatus"] }) {
-  const { showSnackbar } = useSnackbar();
-  const [hidden, setHidden] = useState(() => {
-    try {
-      return localStorage.getItem(BACKGROUND_TIP_DISMISSED) === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  const dismiss = () => {
-    setHidden(true);
-    try {
-      localStorage.setItem(BACKGROUND_TIP_DISMISSED, "1");
-    } catch {
-      // Still allow dismissal for this visit if WebView storage is unavailable.
-    }
-  };
-
-  const openSettings = async () => {
-    try {
-      await invoke("nearby_open_background_settings");
-    } catch (error) {
-      showSnackbar(`Failed to open app settings: ${error}`, "error");
-    }
-  };
-
-  const settingsButton = (
-    <Button size="small" onClick={openSettings}>
-      Open app settings
-    </Button>
-  );
-
-  if (hidden) {
-    return (
-      <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
-        <Button size="small" onClick={() => setHidden(false)}>
-          Background tips
-        </Button>
-        {settingsButton}
-      </Stack>
-    );
-  }
-
-  const isVivo = /vivo|iqoo/i.test(status?.manufacturer ?? "");
-  const exempt = status?.ignoringBatteryOptimizations;
-  const restricted = status?.backgroundRestricted;
-
-  return (
-    <Alert
-      severity={restricted ? "warning" : "info"}
-      onClose={dismiss}
-      closeText="Dismiss background tips"
-    >
-      <Stack spacing={1} alignItems="flex-start">
-        <Typography variant="subtitle2">Keep Nearby running in the background</Typography>
-        <Typography variant="body2">
-          Your phone may pause incoming requests when you switch apps or lock
-          the screen, even if Android reports no restrictions.
-        </Typography>
-        <Typography variant="body2">
-          {isVivo
-            ? "On vivo or iQOO, go to Settings → Battery → Background power consumption management → Flying → Allow high background power consumption."
-            : "In Flying’s app settings, open Battery and allow unrestricted background use."}
-        </Typography>
-        <Typography variant="caption">
-          Android battery optimization: {exempt == null ? "unknown" : exempt ? "off" : "on"}.
-          {" "}Background restriction: {restricted == null ? "unknown" : restricted ? "on" : "off"}.
-        </Typography>
-        {settingsButton}
-      </Stack>
-    </Alert>
-  );
-}
 
 function NearbyPage({ active }: { active: boolean }) {
   const [serviceState, setServiceState] = useAtom(nearbyStateAtom);
@@ -181,7 +110,7 @@ function NearbyPage({ active }: { active: boolean }) {
     {},
   );
   const [selection, setSelection] = useState<PickedEntity | null>(null);
-
+  const [batteryTipsOpen, setBatteryTipsOpen] = useState(false);
 
   const [isAndroid] = useState(() => {
     try {
@@ -198,12 +127,21 @@ function NearbyPage({ active }: { active: boolean }) {
     try {
       const state = await invoke<NearbyServiceState>("nearby_start");
       setServiceState(state);
-      showSnackbar("Nearby BLE discovery started", "success");
+      if (state.running) showSnackbar("Nearby BLE discovery started", "success");
     } catch (error) {
       showSnackbar(`Failed to start Nearby: ${error}`, "error");
       await refreshState();
     }
   });
+
+  const handleOpenBackgroundSettings = async () => {
+    try {
+      await invoke("nearby_open_background_settings");
+      setBatteryTipsOpen(false);
+    } catch (error) {
+      showSnackbar(`Failed to open app settings: ${error}`, "error");
+    }
+  };
 
   const handleOpenOverlaySettings = useCallback(async () => {
     try {
@@ -340,6 +278,11 @@ function NearbyPage({ active }: { active: boolean }) {
   );
 
   const isRunning = serviceState?.running ?? false;
+  const background = serviceState?.backgroundStatus;
+  const exempt = background?.ignoringBatteryOptimizations;
+  const restricted = background?.backgroundRestricted;
+  const showBatteryTip = isAndroid && isRunning && (exempt === false || restricted === true);
+  const isVivo = /vivo|iqoo/i.test(background?.manufacturer ?? "");
 
   return (
     <Stack spacing={2}>
@@ -364,7 +307,7 @@ function NearbyPage({ active }: { active: boolean }) {
               : "Discovering nearby Flying devices via Bluetooth…"}
           </Typography>
         </Box>
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
           <Chip
             icon={
               isRunning ? (
@@ -373,11 +316,21 @@ function NearbyPage({ active }: { active: boolean }) {
                 <BluetoothIcon fontSize="small" />
               )
             }
-            label={isRunning ? "BLE Active" : "BLE Inactive"}
+            label={isRunning ? "Active" : "Inactive"}
             color={isRunning ? "primary" : "default"}
             size="small"
             variant={isRunning ? "filled" : "outlined"}
           />
+          {isAndroid && (
+            <IconButton
+              size="small"
+              onClick={() => setBatteryTipsOpen(true)}
+              title="Background battery tips"
+              aria-label="Background battery tips"
+            >
+              <BatteryIcon fontSize="small" />
+            </IconButton>
+          )}
           {isAndroid && !serviceState?.overlayGranted && (
             <IconButton
               size="small"
@@ -388,14 +341,6 @@ function NearbyPage({ active }: { active: boolean }) {
               <OverlayIcon fontSize="small" />
             </IconButton>
           )}
-          <IconButton
-            size="small"
-            onClick={refreshState}
-            title="Refresh status"
-            aria-label="Refresh status"
-          >
-            <RefreshIcon fontSize="small" />
-          </IconButton>
         </Stack>
       </Box>
 
@@ -422,7 +367,9 @@ function NearbyPage({ active }: { active: boolean }) {
           {!serviceState.permissionsGranted
             ? "Bluetooth permissions are required to discover nearby devices."
             : !serviceState.bluetoothEnabled
-              ? "Please turn on Bluetooth, then click Enable."
+              ? isAndroid
+                ? "Tap Enable to turn on Bluetooth and start Nearby discovery."
+                : "Please turn on Bluetooth, then click Enable."
               : serviceState.error
                 ? serviceState.error
                 : "Nearby discovery is currently paused."}
@@ -450,8 +397,45 @@ function NearbyPage({ active }: { active: boolean }) {
           </Alert>
         )}
 
-      {isAndroid && serviceState?.running && (
-        <BackgroundTip status={serviceState.backgroundStatus} />
+      {showBatteryTip && (
+        <Alert
+          severity="info"
+          action={
+            <Button color="inherit" size="small" onClick={handleOpenBackgroundSettings}>
+              Settings
+            </Button>
+          }
+        >
+          Allow unrestricted battery use to help Nearby receive transfer requests while the screen is locked.
+        </Alert>
+      )}
+
+      {batteryTipsOpen && (
+        <Dialog open onClose={() => setBatteryTipsOpen(false)} aria-labelledby="battery-tips-title">
+          <DialogTitle id="battery-tips-title">Background battery use</DialogTitle>
+          <DialogContent>
+            <DialogContentText>
+              Battery optimization: {exempt == null ? "Unknown" : exempt ? "Off" : "On"}
+            </DialogContentText>
+            <DialogContentText>
+              Background restriction: {restricted == null ? "Unknown" : restricted ? "On" : "Off"}
+            </DialogContentText>
+            <DialogContentText sx={{ mt: 1 }}>
+              If you miss requests when the screen locks, open Battery in Flying’s app settings
+              and allow unrestricted background use.
+            </DialogContentText>
+            {isVivo && (
+              <DialogContentText sx={{ mt: 1 }}>
+                On vivo or iQOO, go to Settings → Battery → Background power consumption management
+                → Flying and allow high background power consumption. Flying can’t check this setting.
+              </DialogContentText>
+            )}
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setBatteryTipsOpen(false)}>Close</Button>
+            <Button onClick={handleOpenBackgroundSettings}>Open app settings</Button>
+          </DialogActions>
+        </Dialog>
       )}
 
       <FileSelectionField

@@ -582,7 +582,10 @@ async fn start_ble_internal(
     let _ = release_discovery(&mut slot).await;
     let result = start_ble(app, state, request_perms).await;
     *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
-    *slot = Some(result?);
+    let Some(discovery) = result? else {
+        return Ok(());
+    };
+    *slot = Some(discovery);
     drop(slot);
     #[cfg(target_os = "android")]
     if request_perms {
@@ -595,7 +598,7 @@ async fn start_ble(
     app: &AppHandle,
     state: &Arc<NearbyState>,
     request_perms: bool,
-) -> Result<Discovery, String> {
+) -> Result<Option<Discovery>, String> {
     let ble = app.ble();
     let permission = if request_perms {
         ble.request_permissions().await
@@ -610,7 +613,13 @@ async fn start_ble(
         return Err("No Bluetooth adapter detected".into());
     }
     if !caps.enabled {
-        return Err("Bluetooth is turned off".into());
+        if !cfg!(target_os = "android") || !request_perms {
+            return Err("Bluetooth is turned off".into());
+        }
+        #[cfg(target_os = "android")]
+        if !ble.request_enable().await.map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
     }
     let options = identity::advertising(&state.config.lock().unwrap().device_name);
     let mut server = ble
@@ -648,7 +657,7 @@ async fn start_ble(
         let _ = app.emit("nearby-availability-changed", ());
         result
     });
-    Ok(Discovery { stop, task })
+    Ok(Some(Discovery { stop, task }))
 }
 
 async fn scan_when_visible(
@@ -749,14 +758,10 @@ async fn build_service_state(
     };
     let running = *state.running.borrow();
     #[cfg(target_os = "android")]
-    let (overlay_granted, background_status) = if running {
-        tokio::join!(
-            overlay_granted(app),
-            crate::nearby_service::background_status(app)
-        )
-    } else {
-        (overlay_granted(app).await, None)
-    };
+    let (overlay_granted, background_status) = tokio::join!(
+        overlay_granted(app),
+        crate::nearby_service::background_status(app)
+    );
 
     Ok(NearbyServiceState {
         enabled,

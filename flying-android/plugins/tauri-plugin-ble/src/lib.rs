@@ -92,6 +92,11 @@ impl<R: Runtime> Ble<R> {
         self.backend.capabilities().await
     }
 
+    #[cfg(target_os = "android")]
+    pub async fn request_enable(&self) -> Result<bool> {
+        self.backend.request_enable().await
+    }
+
     pub async fn start_scan(&self, service_uuids: &[Uuid]) -> Result<BleScan> {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let backend = self.backend.clone();
