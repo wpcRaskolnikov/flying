@@ -25,6 +25,10 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": "all",
+    "resources": {
+      "../../LICENSE": "legal/LICENSE",
+      "../../LICENSES/": "legal/LICENSES/"
+    },
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

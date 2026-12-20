@@ -28,8 +28,8 @@ import IncomingTransferDialog from "./components/IncomingTransferDialog";
 const tabs = [
   { label: "Discover", icon: <SearchIcon />, component: DiscoverPage },
   { label: "Transfer", icon: <TransferIcon />, component: TransferPage },
-  { label: "Collab", icon: <EditIcon />, component: CollabEditPage },
   { label: "Nearby", icon: <RadarIcon />, component: NearbyPage },
+  { label: "Collab", icon: <EditIcon />, component: CollabEditPage },
   { label: "Settings", icon: <SettingsIcon />, component: SettingsPage },
 ];
 

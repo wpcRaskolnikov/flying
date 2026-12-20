@@ -282,7 +282,7 @@ function NearbyPage({ active }: { active: boolean }) {
   const exempt = background?.ignoringBatteryOptimizations;
   const restricted = background?.backgroundRestricted;
   const showBatteryTip = isAndroid && isRunning && (exempt === false || restricted === true);
-  const isVivo = /vivo|iqoo/i.test(background?.manufacturer ?? "");
+
 
   return (
     <Stack spacing={2}>
@@ -406,30 +406,30 @@ function NearbyPage({ active }: { active: boolean }) {
             </Button>
           }
         >
-          Allow unrestricted battery use to help Nearby receive transfer requests while the screen is locked.
+          Allow background activity to receive requests while locked.
         </Alert>
       )}
 
       {batteryTipsOpen && (
         <Dialog open onClose={() => setBatteryTipsOpen(false)} aria-labelledby="battery-tips-title">
-          <DialogTitle id="battery-tips-title">Background battery use</DialogTitle>
+          <DialogTitle id="battery-tips-title">Battery settings</DialogTitle>
           <DialogContent>
             <DialogContentText>
-              Battery optimization: {exempt == null ? "Unknown" : exempt ? "Off" : "On"}
+              Battery optimization exemption: {exempt == null ? "Unknown" : exempt ? "On" : "Off"}
             </DialogContentText>
             <DialogContentText>
-              Background restriction: {restricted == null ? "Unknown" : restricted ? "On" : "Off"}
+              Background activity: {restricted == null ? "Unknown" : restricted ? "Off" : "On"}
             </DialogContentText>
             <DialogContentText sx={{ mt: 1 }}>
-              If you miss requests when the screen locks, open Battery in Flying’s app settings
-              and allow unrestricted background use.
+              When both settings are On, Flying is less likely to miss transfer requests while
+              your screen is locked. This may use more battery.
             </DialogContentText>
-            {isVivo && (
-              <DialogContentText sx={{ mt: 1 }}>
-                On vivo or iQOO, go to Settings → Battery → Background power consumption management
-                → Flying and allow high background power consumption. Flying can’t check this setting.
-              </DialogContentText>
-            )}
+            <DialogContentText sx={{ mt: 1 }}>
+              Example: Settings → Apps → Flying → Battery → Unrestricted.
+            </DialogContentText>
+            <DialogContentText sx={{ mt: 1 }}>
+              Some phones also have a separate setting to allow high background power consumption.
+            </DialogContentText>
           </DialogContent>
           <DialogActions>
             <Button onClick={() => setBatteryTipsOpen(false)}>Close</Button>

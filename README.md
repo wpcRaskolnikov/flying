@@ -123,3 +123,9 @@ The GUI includes a built-in collaborative editor that lets you:
 ## Contributing
 
 Contributions welcome! Submit issues or pull requests.
+
+## License
+
+Flying’s own code is licensed under the [MIT License](LICENSE). Third-party components retain their own licenses.
+
+The desktop app includes SimpleBLE under the [Noncommercial Source License 1.0](LICENSES/SimpleBLE-NCSL-1.0.md). Commercial or operational use of SimpleBLE requires a separate license. See [LICENSES](LICENSES/) for the SimpleBLE and bundled {fmt} license texts.
