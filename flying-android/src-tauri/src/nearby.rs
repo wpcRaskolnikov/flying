@@ -173,6 +173,7 @@ pub struct NearbyReceiveStatusEvent {
 
 struct TrackedPeer {
     peer: NearbyPeerDto,
+    first_seen: Instant,
     last_seen: Instant,
 }
 
@@ -214,15 +215,7 @@ impl NearbyState {
     }
 
     fn snapshot_peers(&self) -> Vec<NearbyPeerDto> {
-        let mut list: Vec<NearbyPeerDto> = self
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .map(|t| t.peer.clone())
-            .collect();
-        list.sort_by(|a, b| b.rssi.cmp(&a.rssi).then_with(|| a.name.cmp(&b.name)));
-        list
+        peers_in_discovery_order(&self.peers.lock().unwrap())
     }
 
     fn lookup_peer(&self, device_id: &str) -> Option<NearbyPeerDto> {
@@ -234,6 +227,37 @@ impl NearbyState {
     }
 }
 
+fn peers_in_discovery_order(map: &HashMap<String, TrackedPeer>) -> Vec<NearbyPeerDto> {
+    let mut peers: Vec<_> = map.values().collect();
+    peers.sort_unstable_by_key(|t| (t.first_seen, &t.peer.device_id));
+    peers.into_iter().map(|t| t.peer.clone()).collect()
+}
+
+#[test]
+fn peer_order_survives_signal_changes_and_address_rotation() {
+    let mut peers = HashMap::new();
+    let report = |id: &str, name: &str, rssi| NearbyPeerDto {
+        device_id: id.into(),
+        name: name.into(),
+        nickname: None,
+        kind: DeviceKind::Unknown,
+        ble_address: id.into(),
+        rssi,
+    };
+    upsert_tracked_peer(&mut peers, report("a", "Laptop", -40));
+    upsert_tracked_peer(&mut peers, report("b", "Desktop", -60));
+    upsert_tracked_peer(&mut peers, report("a", "Laptop", -80));
+    let list = peers_in_discovery_order(&peers);
+    assert_eq!(list[0].device_id, "a");
+    assert_eq!(list[0].rssi, -80);
+
+    upsert_tracked_peer(&mut peers, report("c", "Laptop", -75));
+    let list = peers_in_discovery_order(&peers);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].device_id, "c");
+    assert_eq!(list[1].device_id, "b");
+}
+
 fn is_placeholder_name(name: &str) -> bool {
     name.starts_with("Flying-")
 }
@@ -241,6 +265,8 @@ fn is_placeholder_name(name: &str) -> bool {
 /// Merges scan updates and deduplicates named peers that rotate their addresses.
 fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: NearbyPeerDto) {
     let target_key = incoming.device_id.clone();
+    let now = Instant::now();
+    let mut first_seen = map.get(&target_key).map_or(now, |t| t.first_seen);
 
     // A later scan update can carry the system name without the nickname.
     if incoming.kind == DeviceKind::Unknown
@@ -253,9 +279,13 @@ fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: Nea
 
     if incoming.kind == DeviceKind::Unknown && !is_placeholder_name(&incoming.name) {
         map.retain(|k, v| {
-            *k == target_key
-                || v.peer.kind != DeviceKind::Unknown
-                || !v.peer.name.eq_ignore_ascii_case(&incoming.name)
+            let rotated = *k != target_key
+                && v.peer.kind == DeviceKind::Unknown
+                && v.peer.name.eq_ignore_ascii_case(&incoming.name);
+            if rotated {
+                first_seen = first_seen.min(v.first_seen);
+            }
+            !rotated
         });
     }
 
@@ -270,7 +300,8 @@ fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: Nea
         target_key,
         TrackedPeer {
             peer: incoming,
-            last_seen: Instant::now(),
+            first_seen,
+            last_seen: now,
         },
     );
 }
