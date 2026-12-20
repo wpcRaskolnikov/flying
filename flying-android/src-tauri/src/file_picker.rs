@@ -18,7 +18,7 @@ pub struct PickedEntity {
 pub async fn pick_file(app: tauri::AppHandle) -> Result<Option<PickedEntity>, String> {
     let api = app.android_fs_async();
     let uri = api
-        .file_picker()
+        .picker()
         .pick_file(
             None,     // Initial location
             &["*/*"], // Target MIME types (all files)
@@ -64,7 +64,7 @@ pub async fn pick_file(app: tauri::AppHandle) -> Result<Option<PickedEntity>, St
 pub async fn pick_folder(app: tauri::AppHandle) -> Result<Option<PickedEntity>, String> {
     let api = app.android_fs_async();
     let uri = api
-        .file_picker()
+        .picker()
         .pick_dir(None, false)
         .await
         .map_err(|e| format!("Dir picker error: {}", e))?;

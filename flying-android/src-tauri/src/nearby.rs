@@ -26,7 +26,7 @@ use crate::hotspot::{self, Endpoint, HotspotCredentials, WifiRoles};
 use crate::nearby_service::NearbyService;
 
 #[cfg(target_os = "android")]
-use tauri_plugin_android_fs::{AndroidFsExt, FileUri};
+use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(not(target_os = "android"))]
@@ -1105,7 +1105,7 @@ impl Transfer<'_> {
                 Direction::Send { file_uri, .. } => {
                     #[cfg(target_os = "android")]
                     let result = {
-                        let uri = FileUri::from_json_str(file_uri)
+                        let uri = FsUri::from_json_str(file_uri)
                             .map_err(|e| format!("Invalid Android file URI: {e}"))?;
                         crate::sender::run_send_android(
                             self.app,
@@ -1167,7 +1167,7 @@ async fn inspect_outbound_item(
     file_uri: &str,
 ) -> Result<(String, u64, bool), String> {
     let uri =
-        FileUri::from_json_str(file_uri).map_err(|e| format!("Invalid Android file URI: {e}"))?;
+        FsUri::from_json_str(file_uri).map_err(|e| format!("Invalid Android file URI: {e}"))?;
     let api = app.android_fs_async();
     let meta = api
         .get_metadata(&uri)
@@ -1178,7 +1178,7 @@ async fn inspect_outbound_item(
         .await
         .map_err(|e| format!("Failed to read file name: {e}"))?;
     let is_folder = meta.is_dir();
-    let size = if is_folder { 0 } else { meta.len() };
+    let size = meta.file_len().unwrap_or(0);
     Ok((name, size, is_folder))
 }
 

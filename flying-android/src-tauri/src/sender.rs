@@ -15,7 +15,7 @@ use {
     flying::metadata::Metadata,
     flying::progress::Progress,
     flying::session::{Role, Session},
-    tauri_plugin_android_fs::{AndroidFsExt, Entry, FileUri},
+    tauri_plugin_android_fs::{AndroidFsExt, Entry, FsUri},
     tokio::fs::File as TokioFile,
     tokio::io::AsyncWriteExt,
 };
@@ -79,7 +79,7 @@ pub async fn send_file(
         let transfer_fut: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
         > = {
-            let uri = FileUri::from_json_str(&file_uri).expect("Failed to parse URI");
+            let uri = FsUri::from_json_str(&file_uri).expect("Failed to parse URI");
             Box::pin(async move {
                 run_send_android(&_app, &uri, &password, Some(progress_tx), stream)
                     .await
@@ -129,7 +129,7 @@ pub async fn send_file(
 #[cfg(target_os = "android")]
 pub(crate) async fn run_send_android(
     app: &tauri::AppHandle,
-    uri: &FileUri,
+    uri: &FsUri,
     password: &str,
     progress_tx: Option<mpsc::Sender<u8>>,
     stream: Box<dyn NetworkStream>,
@@ -156,14 +156,14 @@ pub(crate) async fn run_send_android(
 async fn send_file_android(
     app: &tauri::AppHandle,
     session: &mut Session<Box<dyn NetworkStream>>,
-    uri: &FileUri,
+    uri: &FsUri,
     base_path: Option<&str>,
     progress_tx: Option<mpsc::Sender<u8>>,
 ) -> anyhow::Result<()> {
     let api = app.android_fs_async();
 
     let source_file = api.open_file_readable(uri).await?;
-    let file_size = api.get_metadata(uri).await?.len();
+    let file_size = api.get_metadata(uri).await?.file_len_or_err()?;
 
     let file_name = api.get_name(uri).await?;
     let relative_path = match base_path {
@@ -189,7 +189,7 @@ async fn send_file_android(
 async fn send_folder_android(
     app: &tauri::AppHandle,
     session: &mut Session<Box<dyn NetworkStream>>,
-    uri: &FileUri,
+    uri: &FsUri,
     base_path: Option<&str>,
     progress_tx: Option<mpsc::Sender<u8>>,
 ) -> anyhow::Result<()> {
