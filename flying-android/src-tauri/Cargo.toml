@@ -49,8 +49,13 @@ petname = "2"
 hostname = "0.4"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.12", features = ["tray-icon"] }
 tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WindowBuilder creates a native dialog owner without a WebView.
+tauri = { version = "2.12", features = ["unstable"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-android-fs = "31.0.1"

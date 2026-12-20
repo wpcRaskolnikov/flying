@@ -8,6 +8,8 @@ mod nearby_service;
 mod receiver;
 mod room_manager;
 mod sender;
+#[cfg(desktop)]
+mod tray;
 mod utils;
 
 use std::sync::{Arc, Mutex as StdMutex};
@@ -53,6 +55,10 @@ pub fn run() {
         .plugin(tauri_plugin_ble::init())
         .plugin(tauri_plugin_wifi::init())
         .setup(|app| {
+            #[cfg(desktop)]
+            if let Err(error) = tray::setup_tray(app) {
+                tracing::warn!("Tray unavailable, keeping normal close behavior: {error}");
+            }
             nearby::setup(app.handle());
             Ok(())
         })

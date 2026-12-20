@@ -816,6 +816,31 @@ async fn build_service_state(
 // Inbound & outbound transfer flow — pure SoftAP
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "windows")]
+struct DialogOwner(tauri::Window);
+
+#[cfg(target_os = "windows")]
+impl DialogOwner {
+    fn new(app: &AppHandle) -> tauri::Result<Self> {
+        tauri::WindowBuilder::new(app, format!("nearby-dialog-{}", Uuid::new_v4()))
+            .visible(false)
+            .focused(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .build()
+            .map(Self)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DialogOwner {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.destroy() {
+            warn!("Could not destroy Nearby dialog owner: {e}");
+        }
+    }
+}
+
 async fn confirm_incoming_transfer(
     app: &AppHandle,
     state: &Arc<NearbyState>,
@@ -854,15 +879,31 @@ async fn confirm_incoming_transfer(
         return false;
     }
 
+    // Keep the owner alive across rx.await, including timeout and disconnect cancellation.
+    #[cfg(target_os = "windows")]
+    let owner = DialogOwner::new(app);
+
     #[cfg(not(target_os = "android"))]
     {
-        if let Some(window) = app.get_webview_window("main") {
+        let window = app.get_webview_window("main");
+        if let Some(window) = &window {
             let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
         }
+        let dialog = app.dialog().message(request.message());
+        #[cfg(target_os = "windows")]
+        let dialog = match &owner {
+            Ok(owner) => dialog.parent(&owner.0),
+            Err(e) => {
+                warn!("Could not create Nearby dialog owner, using main window: {e}");
+                match window {
+                    Some(window) => dialog.parent(&window),
+                    None => dialog,
+                }
+            }
+        };
         let state = state.clone();
         let request_id = request.request_id.to_owned();
-        app.dialog()
-            .message(request.message())
+        dialog
             .title("Incoming Nearby Transfer")
             .kind(MessageDialogKind::Info)
             .buttons(MessageDialogButtons::OkCancelCustom(
