@@ -303,7 +303,9 @@ impl Peripheral {
                     None => break,
                 },
                 w = writes.next() => match w {
-                    Some(LocalCharacteristicEvent::Written(d)) if client.is_some() => PeripheralEvent::Write(d),
+                    Some(LocalCharacteristicEvent::Written(data)) if client.is_some() => {
+                        PeripheralEvent::Write { data, mtu: None }
+                    }
                     Some(_) => continue,
                     None => break,
                 },

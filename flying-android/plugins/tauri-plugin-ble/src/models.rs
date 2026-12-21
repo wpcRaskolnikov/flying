@@ -59,7 +59,7 @@ impl PeripheralOptions {
 pub enum PeripheralEvent {
     Connected,
     Subscribed,
-    Write(Vec<u8>),
+    Write { data: Vec<u8>, mtu: Option<u16> },
     Disconnected,
 }
 

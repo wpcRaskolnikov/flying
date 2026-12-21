@@ -53,6 +53,7 @@ import no.nordicsemi.kotlin.ble.core.Permission as GattPermission
 import no.nordicsemi.kotlin.ble.core.WriteType
 import no.nordicsemi.kotlin.ble.environment.android.NativeAndroidEnvironment
 import no.nordicsemi.kotlin.ble.server.WriteResponse
+import no.nordicsemi.kotlin.ble.server.android.Client
 import no.nordicsemi.kotlin.ble.server.android.LocalServer
 import no.nordicsemi.kotlin.ble.server.android.native
 import java.util.concurrent.ConcurrentHashMap
@@ -393,17 +394,20 @@ class BlePlugin(private val activity: Activity) : Plugin(activity) {
             val tx = service.characteristics.first { it.uuid == indicateUuid }
 
             // Both the Nordic state flows and the write handler may observe a new client first.
-            fun sync() {
-                val connected = local.connectedClients.value.singleOrNull()?.address
-                syncClient(connected, tx.subscribers.value.any { it.identifier == connected })
+            fun sync(): Client? {
+                val connected = local.connectedClients.value.singleOrNull()
+                syncClient(connected?.address, tx.subscribers.value.any { it.identifier == connected?.address })
+                return connected
             }
             rx.onWrite {
                 synchronized(this@PeripheralTask) {
-                    sync()
-                    if (!responseNeeded || client.identifier != clientAddress) {
+                    val connected = sync()
+                    if (!responseNeeded || connected == null || client.identifier != connected.address) {
                         WriteResponse.Failure(OperationStatus.WriteNotPermitted)
                     } else {
-                        peripheral(mapOf("write" to value.toU8Array()))
+                        // MTU negotiation may finish after the connection event.
+                        val write = mapOf("data" to value.toU8Array(), "mtu" to connected.mtu.value)
+                        peripheral(mapOf("write" to write))
                         WriteResponse.Success
                     }
                 }

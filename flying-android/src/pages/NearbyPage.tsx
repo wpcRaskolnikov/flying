@@ -18,6 +18,7 @@ import {
   Typography,
 } from "@mui/material";
 import {
+  BatteryAlert as BatteryAlertIcon,
   BatteryStd as BatteryIcon,
   Bluetooth as BluetoothIcon,
   BluetoothSearching as BluetoothSearchingIcon,
@@ -33,14 +34,28 @@ import { useAtom, useSetAtom } from "jotai";
 import FileSelectionField from "../components/FileSelectionField";
 import { useAsyncAction, useSnackbar } from "../hooks";
 import { useFileDrop } from "../hooks/useFileDrop";
-import { nearbyPeersAtom, nearbyStateAtom, refreshNearbyStateAtom } from "../store";
+import {
+  nearbyPeersAtom,
+  nearbyStateAtom,
+  refreshNearbyStateAtom,
+} from "../store";
 import type { PickedEntity } from "../contracts/filePicker";
-import type { NearbyDeviceKind, NearbyPeerDto, NearbyServiceState } from "../contracts/nearby";
+import type {
+  NearbyDeviceKind,
+  NearbyPeerDto,
+  NearbyServiceState,
+} from "../contracts/nearby";
 
 interface NearbySendStatusEvent {
   deviceId: string;
   requestId: string;
-  status: "waiting" | "connecting" | "transferring" | "completed" | "rejected" | "error";
+  status:
+    | "waiting"
+    | "connecting"
+    | "transferring"
+    | "completed"
+    | "rejected"
+    | "error";
   progress: number | null;
   channel: string | null;
   message: string | null;
@@ -54,7 +69,6 @@ type NearbyTransfer = {
 };
 
 const deviceIcons: Record<NearbyDeviceKind, typeof DeviceIcon> = {
-
   mobile: MobileIcon,
   unknown: DeviceIcon,
 };
@@ -69,8 +83,7 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
     error: "Transfer failed",
   };
 
-  const channelLabel =
-    transfer.channel === "hotspot" ? "Hotspot Direct" : null;
+  const channelLabel = transfer.channel === "hotspot" ? "Hotspot Direct" : null;
 
   return (
     <Stack spacing={0.5} role="status">
@@ -86,7 +99,12 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
             `: ${transfer.message}`}
         </Typography>
         {channelLabel && (
-          <Chip label={channelLabel} size="small" color="primary" variant="outlined" />
+          <Chip
+            label={channelLabel}
+            size="small"
+            color="primary"
+            variant="outlined"
+          />
         )}
       </Stack>
       {transfer.status === "connecting" && <LinearProgress />}
@@ -100,7 +118,6 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
     </Stack>
   );
 }
-
 
 function NearbyPage({ active }: { active: boolean }) {
   const [serviceState, setServiceState] = useAtom(nearbyStateAtom);
@@ -122,17 +139,19 @@ function NearbyPage({ active }: { active: boolean }) {
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
 
-
-  const { pending: starting, run: handleStartNearby } = useAsyncAction(async () => {
-    try {
-      const state = await invoke<NearbyServiceState>("nearby_start");
-      setServiceState(state);
-      if (state.running) showSnackbar("Nearby BLE discovery started", "success");
-    } catch (error) {
-      showSnackbar(`Failed to start Nearby: ${error}`, "error");
-      await refreshState();
-    }
-  });
+  const { pending: starting, run: handleStartNearby } = useAsyncAction(
+    async () => {
+      try {
+        const state = await invoke<NearbyServiceState>("nearby_start");
+        setServiceState(state);
+        if (state.running)
+          showSnackbar("Nearby BLE discovery started", "success");
+      } catch (error) {
+        showSnackbar(`Failed to start Nearby: ${error}`, "error");
+        await refreshState();
+      }
+    },
+  );
 
   const handleOpenBackgroundSettings = async () => {
     try {
@@ -170,7 +189,12 @@ function NearbyPage({ active }: { active: boolean }) {
     for (const [deviceId, card] of Object.entries(cardRefs.current)) {
       if (!card) continue;
       const rect = card.getBoundingClientRect();
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+      if (
+        x >= rect.left &&
+        x <= rect.right &&
+        y >= rect.top &&
+        y <= rect.bottom
+      ) {
         return deviceId;
       }
     }
@@ -240,7 +264,6 @@ function NearbyPage({ active }: { active: boolean }) {
       else unlisten();
     });
 
-
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void refreshState();
@@ -281,8 +304,9 @@ function NearbyPage({ active }: { active: boolean }) {
   const background = serviceState?.backgroundStatus;
   const exempt = background?.ignoringBatteryOptimizations;
   const restricted = background?.backgroundRestricted;
-  const showBatteryTip = isAndroid && isRunning && (exempt === false || restricted === true);
-
+  const batteryReady = exempt === true && restricted === false;
+  const showBatteryTip =
+    isAndroid && isRunning && (exempt === false || restricted === true);
 
   return (
     <Stack spacing={2}>
@@ -307,7 +331,13 @@ function NearbyPage({ active }: { active: boolean }) {
               : "Discovering nearby Flying devices via Bluetooth…"}
           </Typography>
         </Box>
-        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" alignItems="center">
+        <Stack
+          direction="row"
+          spacing={1}
+          useFlexGap
+          flexWrap="wrap"
+          alignItems="center"
+        >
           <Chip
             icon={
               isRunning ? (
@@ -326,9 +356,17 @@ function NearbyPage({ active }: { active: boolean }) {
               size="small"
               onClick={() => setBatteryTipsOpen(true)}
               title="Background battery tips"
-              aria-label="Background battery tips"
+              aria-label={
+                batteryReady
+                  ? "Battery settings: unrestricted"
+                  : "Review battery settings"
+              }
             >
-              <BatteryIcon fontSize="small" />
+              {batteryReady ? (
+                <BatteryIcon fontSize="small" color="success" />
+              ) : (
+                <BatteryAlertIcon fontSize="small" color="warning" />
+              )}
             </IconButton>
           )}
           {isAndroid && !serviceState?.overlayGranted && (
@@ -401,7 +439,11 @@ function NearbyPage({ active }: { active: boolean }) {
         <Alert
           severity="info"
           action={
-            <Button color="inherit" size="small" onClick={handleOpenBackgroundSettings}>
+            <Button
+              color="inherit"
+              size="small"
+              onClick={handleOpenBackgroundSettings}
+            >
               Settings
             </Button>
           }
@@ -411,29 +453,38 @@ function NearbyPage({ active }: { active: boolean }) {
       )}
 
       {batteryTipsOpen && (
-        <Dialog open onClose={() => setBatteryTipsOpen(false)} aria-labelledby="battery-tips-title">
+        <Dialog
+          open
+          onClose={() => setBatteryTipsOpen(false)}
+          aria-labelledby="battery-tips-title"
+        >
           <DialogTitle id="battery-tips-title">Battery settings</DialogTitle>
           <DialogContent>
             <DialogContentText>
-              Battery optimization exemption: {exempt == null ? "Unknown" : exempt ? "On" : "Off"}
+              Battery optimization exemption:{" "}
+              {exempt == null ? "Unknown" : exempt ? "On" : "Off"}
             </DialogContentText>
             <DialogContentText>
-              Background activity: {restricted == null ? "Unknown" : restricted ? "Off" : "On"}
+              Background activity:{" "}
+              {restricted == null ? "Unknown" : restricted ? "Off" : "On"}
             </DialogContentText>
             <DialogContentText sx={{ mt: 1 }}>
-              When both settings are On, Flying is less likely to miss transfer requests while
-              your screen is locked. This may use more battery.
+              When both settings are On, Flying is less likely to miss transfer
+              requests while your screen is locked. This may use more battery.
             </DialogContentText>
             <DialogContentText sx={{ mt: 1 }}>
               Example: Settings → Apps → Flying → Battery → Unrestricted.
             </DialogContentText>
             <DialogContentText sx={{ mt: 1 }}>
-              Some phones also have a separate setting to allow high background power consumption.
+              Some phones also have a separate setting to allow high background
+              power consumption.
             </DialogContentText>
           </DialogContent>
           <DialogActions>
             <Button onClick={() => setBatteryTipsOpen(false)}>Close</Button>
-            <Button onClick={handleOpenBackgroundSettings}>Open app settings</Button>
+            <Button onClick={handleOpenBackgroundSettings}>
+              Open app settings
+            </Button>
           </DialogActions>
         </Dialog>
       )}
