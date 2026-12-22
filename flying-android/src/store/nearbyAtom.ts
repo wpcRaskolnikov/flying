@@ -1,6 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
 import { atom } from "jotai";
-import type { NearbyPeerDto, NearbyServiceState } from "../contracts/nearby";
+
+export interface NearbyPeerDto {
+  deviceId: string;
+  name: string;
+  nickname?: string;
+  kind: "mobile" | "unknown";
+  bleAddress: string;
+  rssi: number;
+}
+
+export interface NearbyServiceState {
+  enabled: boolean;
+  running: boolean;
+  deviceId: string;
+  deviceName: string;
+  bluetoothEnabled: boolean;
+  permissionsGranted: boolean;
+  overlayGranted: boolean;
+  backgroundStatus?: {
+    manufacturer: string;
+    ignoringBatteryOptimizations: boolean | null;
+    backgroundRestricted: boolean | null;
+  } | null;
+  peers: NearbyPeerDto[];
+  error: string | null;
+}
 
 const nearbyStatusAtom = atom<Omit<NearbyServiceState, "peers"> | null>(null);
 const revisionAtom = atom(0);

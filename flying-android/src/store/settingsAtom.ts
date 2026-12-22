@@ -2,8 +2,7 @@ import { atom } from "jotai";
 
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
-import type { NearbyServiceState } from "../contracts/nearby";
-import { nearbyStateAtom } from "./nearbyAtom";
+import { nearbyStateAtom, type NearbyServiceState } from "./nearbyAtom";
 
 export const settingsStore = load("settings.json");
 export const DEFAULT_PORT = 3290;

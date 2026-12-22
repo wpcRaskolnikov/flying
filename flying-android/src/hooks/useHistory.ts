@@ -1,23 +1,20 @@
 import { useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 
-function createHistory(storageKey: string, limit: number) {
-  return { atom: atomWithStorage<string[]>(storageKey, []), limit };
-}
+const MAX_HISTORY = 4;
 
 const histories = {
-  connectIp: createHistory("connectIp", 4),
-  relayAddr: createHistory("relayAddr", 4),
-  "collab-serverAddr": createHistory("collab-serverAddr", 3),
+  connectIp: atomWithStorage<string[]>("connectIp", []),
+  relayAddr: atomWithStorage<string[]>("relayAddr", []),
+  collabAddr: atomWithStorage<string[]>("collabAddr", []),
 };
 
 export function useHistory(storageKey: keyof typeof histories) {
-  const { atom, limit } = histories[storageKey];
-  const [history, setHistory] = useAtom(atom);
+  const [history, setHistory] = useAtom(histories[storageKey]);
 
   function updateHistory(update: (previous: string[]) => string[]) {
     try {
-      setHistory((previous) => update(previous).slice(0, limit));
+      setHistory((previous) => update(previous).slice(0, MAX_HISTORY));
     } catch (error) {
       console.error(`Failed to save ${storageKey} history:`, error);
     }
@@ -34,7 +31,7 @@ export function useHistory(storageKey: keyof typeof histories) {
   }
 
   return {
-    history: history.length > limit ? history.slice(0, limit) : history,
+    history: history.length > MAX_HISTORY ? history.slice(0, MAX_HISTORY) : history,
     addToHistory,
     removeFromHistory,
   };

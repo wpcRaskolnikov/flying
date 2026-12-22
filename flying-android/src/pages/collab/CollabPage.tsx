@@ -41,13 +41,13 @@ function CollabPage() {
   const [isServerRunning, setIsServerRunning] = useState(false);
   const roomName = usePassphrase(2);
   const [userName, setUserName] = useState("");
-  const [serverAddr, setServerAddr] = useState("");
+  const [collabAddr, setCollabAddr] = useState("");
   const [useWss, setUseWss] = useState(false);
   const [activeSession, setActiveSession] = useState<SessionConfig | null>(
     null,
   );
   const { showSnackbar } = useSnackbar();
-  const serverAddrHistory = useHistory("collab-serverAddr");
+  const collabAddrHistory = useHistory("collabAddr");
 
   const { peers, status, collabDoc } = useCollab(activeSession);
   const currentRoom = activeSession?.room ?? "";
@@ -66,7 +66,7 @@ function CollabPage() {
       try {
         await invoke("start_collab_server", { port: DEFAULT_PORT });
         setIsServerRunning(true);
-        setServerAddr(`127.0.0.1:${DEFAULT_PORT}`);
+        setCollabAddr(`127.0.0.1:${DEFAULT_PORT}`);
         setUseWss(false);
         showSnackbar("Local server started", "success");
       } catch (e: any) {
@@ -77,7 +77,7 @@ function CollabPage() {
   };
 
   const handleJoinRoom = () => {
-    if (!serverAddr.trim()) {
+    if (!collabAddr.trim()) {
       showSnackbar("Please enter server address", "error");
       return;
     }
@@ -91,9 +91,9 @@ function CollabPage() {
     }
 
     const protocol = useWss ? "wss" : "ws";
-    serverAddrHistory.addToHistory(serverAddr);
+    collabAddrHistory.addToHistory(collabAddr);
     setActiveSession({
-      serverUrl: `${protocol}://${serverAddr.trim()}`,
+      serverUrl: `${protocol}://${collabAddr.trim()}`,
       room: roomName.value.trim(),
       name: userName.trim(),
     });
@@ -147,9 +147,9 @@ function CollabPage() {
           </FormControl>
           <Autocomplete
             freeSolo
-            options={serverAddrHistory.history}
-            value={serverAddr}
-            onInputChange={(_, newValue) => setServerAddr(newValue)}
+            options={collabAddrHistory.history}
+            value={collabAddr}
+            onInputChange={(_, newValue) => setCollabAddr(newValue)}
             sx={{ flexGrow: 1 }}
             renderOption={(props, option) => (
               <Box
@@ -163,7 +163,7 @@ function CollabPage() {
                   size="small"
                   onClick={(e) => {
                     e.stopPropagation();
-                    serverAddrHistory.removeFromHistory(option);
+                    collabAddrHistory.removeFromHistory(option);
                   }}
                 >
                   <DeleteIcon fontSize="small" />

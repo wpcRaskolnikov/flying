@@ -7,9 +7,9 @@ export function useAsyncAction<Args extends unknown[]>(
   const [pending, setPending] = useState(false);
 
   async function run(...args: Args) {
-    // Guard repeat calls even before the disabled state renders.
     if (inFlight.current) return;
     inFlight.current = true;
+
     setPending(true);
     try {
       await action(...args);
