@@ -39,7 +39,7 @@ import {
   nearbyStateAtom,
   refreshNearbyStateAtom,
 } from "../store";
-import type { PickedEntity } from "../contracts/filePicker";
+import { pickFile, pickFolder, type PickedEntity } from "../services/filePicker";
 import type {
   NearbyDeviceKind,
   NearbyPeerDto,
@@ -285,9 +285,7 @@ function NearbyPage({ active }: { active: boolean }) {
       try {
         const item =
           (deviceId === undefined ? null : selection) ??
-          (await invoke<PickedEntity | null>(
-            kind === "file" ? "pick_file" : "pick_folder",
-          ));
+          (await (kind === "file" ? pickFile() : pickFolder()));
         if (!item) return;
 
         setSelection(item);

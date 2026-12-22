@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import {
   Box, Button, FormControl, IconButton, InputLabel, LinearProgress,
   MenuItem, Select, Stack, TextField, Typography,
@@ -15,96 +15,73 @@ import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
 import { portAtom } from "../../store";
-import { useSnackbar } from "../../hooks";
-import type { PickedEntity } from "../../contracts/filePicker";
-import type { ConnectionConfig, TransferStatus } from "../../contracts/transfer";
+import { useHistory, useSnackbar } from "../../hooks";
+import { pickFolder, type PickedEntity } from "../../services/filePicker";
+import type { ConnectionConfig, TransferState, TransferStatus } from "./types";
 import AddressInput from "./AddressInput";
-import { useAddressHistory } from "./useAddressHistory";
 import { usePassword } from "./usePassword";
 
 function ReceivePanel() {
-  const [outputDirUri, setOutputDirUri] = useState<string>("");
-  const [outputDirName, setOutputDirName] = useState<string>("");
+  const [outputDir, setOutputDir] = useState<PickedEntity | null>(null);
   const { password, setPassword, generatePassword, copyPassword } = usePassword();
   const [config, setConfig] = useState<ConnectionConfig>({ mode: "connect", connectIp: "" });
-  const connectIpHistory = useAddressHistory("connectIp");
-  const relayAddrHistory = useAddressHistory("relayAddr");
-  const [isReceiving, setIsReceiving] = useState(false);
-  const [status, setStatus] = useState("");
-  const [progress, setProgress] = useState(0);
+  const connectIpHistory = useHistory("connectIp");
+  const relayAddrHistory = useHistory("relayAddr");
+  const [transfer, setTransfer] = useState<TransferState>({ phase: "idle" });
+  const isReceiving = transfer.phase !== "idle" && transfer.phase !== "completed";
 
   const port = useAtomValue(portAtom);
   const { showSnackbar } = useSnackbar();
 
-  const configModeRef = useRef(config.mode);
-  configModeRef.current = config.mode;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const loadDefaultFolder = async () => {
-    try {
-      const folderPath = await invoke<string>("get_default_folder");
-      setOutputDirName(folderPath);
-      setOutputDirUri(folderPath);
-    } catch (error) {
-      console.error("Failed to load default folder:", error);
+  useEffect(() => {
+    async function loadDefaultFolder() {
+      try {
+        const folderPath = await invoke<string>("get_default_folder");
+        setOutputDir({ pathOrUri: folderPath, name: folderPath });
+      } catch (error) {
+        console.error("Failed to load default folder:", error);
+      }
     }
-  };
+    loadDefaultFolder();
+  }, []);
 
   useEffect(() => {
-    loadDefaultFolder();
-
-    const unlisten = listen<TransferStatus>(
-      "receive-status-update",
-      (event) => {
-        const { status, data } = event.payload;
-
-        switch (status) {
-          case "ready":
-            if (data && configModeRef.current === "relay_listen") {
-              setConfig((prev) => ({ ...prev, peerId: data }));
-            }
-            setIsReceiving(true);
-            setStatus("Waiting for connection...");
-            break;
-          case "processing":
-            setIsReceiving(true);
-            setProgress(data as number);
-            setStatus(`Receiving file... ${data}%`);
-            break;
-          case "completed":
-            setIsReceiving(false);
-            setStatus("Receive completed!");
-            setProgress(100);
-            showSnackbar("File received successfully", "success");
-
-            if (timerRef.current) clearTimeout(timerRef.current);
-            timerRef.current = setTimeout(() => {
-              setStatus("");
-              setProgress(0);
-            }, 2000);
-            break;
-          case "error":
-            setIsReceiving(false);
-            setStatus("");
-            setProgress(0);
-            showSnackbar((data as string) || "An error occurred", "error");
-            break;
-        }
-      },
-    );
-
+    const unlisten = listen<TransferStatus>("receive-status-update", ({ payload }) => {
+      switch (payload.status) {
+        case "ready":
+          if (payload.data) {
+            setConfig((prev) => prev.mode === "relay_listen" ? { ...prev, peerId: payload.data } : prev);
+          }
+          setTransfer({ phase: "ready" });
+          break;
+        case "processing":
+          setTransfer({ phase: "processing", progress: payload.data });
+          break;
+        case "completed":
+          setTransfer({ phase: "completed" });
+          showSnackbar("File received successfully", "success");
+          break;
+        case "error":
+          setTransfer({ phase: "idle" });
+          showSnackbar(payload.data || "An error occurred", "error");
+          break;
+      }
+    });
     return () => {
       unlisten.then((fn) => fn());
     };
   }, [showSnackbar]);
 
+  useEffect(() => {
+    if (transfer.phase !== "completed") return;
+    const timer = setTimeout(() => setTransfer({ phase: "idle" }), 2000);
+    return () => clearTimeout(timer);
+  }, [transfer]);
+
   const handlePickFolder = async () => {
     try {
-      const result = await invoke<PickedEntity | null>("pick_folder");
-      if (result) {
-        setOutputDirUri(result.pathOrUri);
-        setOutputDirName(result.name);
-      }
+      const result = await pickFolder();
+      if (result) setOutputDir(result);
     } catch (error) {
       console.error("Failed to pick folder:", error);
       showSnackbar(`Failed to pick folder: ${error}`, "error");
@@ -112,7 +89,7 @@ function ReceivePanel() {
   };
 
   const handleReceive = async () => {
-    if (!outputDirUri) {
+    if (!outputDir?.pathOrUri) {
       showSnackbar("Please select an output folder first", "error");
       return;
     }
@@ -155,14 +132,15 @@ function ReceivePanel() {
         relayAddrHistory.addToHistory(config.relayAddr);
       }
 
-      setIsReceiving(true);
+      setTransfer({ phase: "starting" });
       await invoke("receive_file", {
         password: receivePassword,
         config,
-        outputDirUri: outputDirUri,
+        outputDirUri: outputDir.pathOrUri,
         port,
       });
     } catch (error) {
+      setTransfer({ phase: "idle" });
       console.error("Failed to receive file:", error);
       showSnackbar(`Failed to receive file: ${error}`, "error");
     }
@@ -171,9 +149,7 @@ function ReceivePanel() {
   const handleCancelReceive = async () => {
     try {
       await invoke("cancel_receive");
-      setIsReceiving(false);
-      setStatus("");
-      setProgress(0);
+      setTransfer({ phase: "idle" });
       showSnackbar("Transfer cancelled", "success");
     } catch (error) {
       console.error("Failed to cancel transfer:", error);
@@ -188,14 +164,14 @@ function ReceivePanel() {
           fullWidth
           label="Output Folder"
           placeholder="Select output folder"
-          value={outputDirName || ""}
+          value={outputDir?.name ?? ""}
           slotProps={{
             input: {
               readOnly: true,
             },
           }}
           disabled={isReceiving}
-          title={outputDirName || ""}
+          title={outputDir?.name ?? ""}
         />
         <IconButton
           color="primary"
@@ -326,12 +302,17 @@ function ReceivePanel() {
         </Box>
       )}
 
-      {status && (
+      {transfer.phase !== "idle" && transfer.phase !== "starting" && (
         <Box>
           <Typography variant="body2" color="primary" sx={{ mb: 1 }}>
-            {status}
+            {transfer.phase === "ready" && "Waiting for connection..."}
+            {transfer.phase === "processing" && `Receiving file... ${transfer.progress}%`}
+            {transfer.phase === "completed" && "Receive completed!"}
           </Typography>
-          {progress > 0 && <LinearProgress variant="determinate" value={progress} />}
+          {transfer.phase === "processing" && transfer.progress > 0 && (
+            <LinearProgress variant="determinate" value={transfer.progress} />
+          )}
+          {transfer.phase === "completed" && <LinearProgress variant="determinate" value={100} />}
         </Box>
       )}
 

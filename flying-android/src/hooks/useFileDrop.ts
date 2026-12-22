@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { PhysicalPosition } from "@tauri-apps/api/dpi";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { platform } from "@tauri-apps/plugin-os";
-import type { PickedEntity } from "../contracts/filePicker";
+import type { PickedEntity } from "../services/filePicker";
 
 export function useFileDrop(
   enabled: boolean,

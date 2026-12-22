@@ -4,6 +4,13 @@ export type TransferStatus =
   | { status: "completed"; data: null }
   | { status: "error"; data: string };
 
+export type TransferState =
+  | { phase: "idle" }
+  | { phase: "starting" }
+  | { phase: "ready" }
+  | { phase: "processing"; progress: number }
+  | { phase: "completed" };
+
 type ConnectConfig = {
   mode: "connect";
   connectIp: string;

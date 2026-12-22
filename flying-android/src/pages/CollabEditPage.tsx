@@ -35,7 +35,7 @@ import type { Extension } from "@codemirror/state";
 import type { Text as YText } from "yjs";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "@tauri-apps/api/core";
-import { useSnackbar, useYjsCollab, useInputHistory } from "../hooks";
+import { useSnackbar, useYjsCollab, useHistory } from "../hooks";
 import type { SessionConfig } from "../hooks";
 import { predicates, objects } from "friendly-words";
 
@@ -70,7 +70,7 @@ function CollabEditPage() {
     null,
   );
   const { showSnackbar } = useSnackbar();
-  const serverAddrHistory = useInputHistory("collab-serverAddr");
+  const serverAddrHistory = useHistory("collab-serverAddr");
 
   const { peers, status, text, extensions } = useYjsCollab(activeSession);
   const currentRoom = activeSession?.room ?? "";

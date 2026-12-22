@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import {
   Box, Button, FormControl, IconButton, InputLabel, LinearProgress,
   MenuItem, Select, Stack, TextField, Typography,
@@ -15,81 +15,62 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
 import FileSelectionField from "../../components/FileSelectionField";
 import { portAtom } from "../../store";
-import { useSnackbar } from "../../hooks";
+import { useHistory, useSnackbar } from "../../hooks";
 import { useFileDrop } from "../../hooks/useFileDrop";
-import type { PickedEntity } from "../../contracts/filePicker";
-import type { ConnectionConfig, TransferStatus } from "../../contracts/transfer";
+import { pickFile, pickFolder, type PickedEntity } from "../../services/filePicker";
+import type { ConnectionConfig, TransferState, TransferStatus } from "./types";
 import AddressInput from "./AddressInput";
-import { useAddressHistory } from "./useAddressHistory";
 import { usePassword } from "./usePassword";
 
 function SendPanel({ active }: { active: boolean }) {
   const [selection, setSelection] = useState<PickedEntity | null>(null);
   const { password, setPassword, generatePassword, copyPassword } = usePassword();
   const [config, setConfig] = useState<ConnectionConfig>({ mode: "connect", connectIp: "" });
-  const connectIpHistory = useAddressHistory("connectIp");
-  const relayAddrHistory = useAddressHistory("relayAddr");
-  const [isSending, setIsSending] = useState(false);
-  const [status, setStatus] = useState("");
-  const [progress, setProgress] = useState(0);
+  const connectIpHistory = useHistory("connectIp");
+  const relayAddrHistory = useHistory("relayAddr");
+  const [transfer, setTransfer] = useState<TransferState>({ phase: "idle" });
+  const isSending = transfer.phase !== "idle" && transfer.phase !== "completed";
   const { isDragging } = useFileDrop(active && !isSending, setSelection);
 
   const { showSnackbar } = useSnackbar();
   const port = useAtomValue(portAtom);
 
-  const configModeRef = useRef(config.mode);
-  configModeRef.current = config.mode;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   useEffect(() => {
-    const unlisten = listen<TransferStatus>(
-      "send-status-update",
-      (event) => {
-        const { status, data } = event.payload;
-
-        switch (status) {
-          case "ready":
-            if (data && configModeRef.current === "relay_listen") {
-              setConfig((prev) => ({ ...prev, peerId: data }));
-            }
-            setIsSending(true);
-            setStatus("Waiting for connection...");
-            break;
-          case "processing":
-            setIsSending(true);
-            setProgress(data as number);
-            setStatus(`Sending file... ${data}%`);
-            break;
-          case "completed":
-            setIsSending(false);
-            setStatus("Send completed!");
-            setProgress(100);
-            showSnackbar("File sent successfully", "success");
-
-            if (timerRef.current) clearTimeout(timerRef.current);
-            timerRef.current = setTimeout(() => {
-              setStatus("");
-              setProgress(0);
-            }, 2000);
-            break;
-          case "error":
-            setIsSending(false);
-            setStatus("");
-            setProgress(0);
-            showSnackbar((data as string) || "An error occurred", "error");
-            break;
-        }
-      },
-    );
-
+    const unlisten = listen<TransferStatus>("send-status-update", ({ payload }) => {
+      switch (payload.status) {
+        case "ready":
+          if (payload.data) {
+            setConfig((prev) => prev.mode === "relay_listen" ? { ...prev, peerId: payload.data } : prev);
+          }
+          setTransfer({ phase: "ready" });
+          break;
+        case "processing":
+          setTransfer({ phase: "processing", progress: payload.data });
+          break;
+        case "completed":
+          setTransfer({ phase: "completed" });
+          showSnackbar("File sent successfully", "success");
+          break;
+        case "error":
+          setTransfer({ phase: "idle" });
+          showSnackbar(payload.data || "An error occurred", "error");
+          break;
+      }
+    });
     return () => {
       unlisten.then((fn) => fn());
     };
   }, [showSnackbar]);
 
+  useEffect(() => {
+    if (transfer.phase !== "completed") return;
+    const timer = setTimeout(() => setTransfer({ phase: "idle" }), 2000);
+    return () => clearTimeout(timer);
+  }, [transfer]);
+
   const handleFileSelect = async () => {
     try {
-      const result = await invoke<PickedEntity | null>("pick_file");
+      const result = await pickFile();
       if (result) setSelection(result);
     } catch (error) {
       console.error("Failed to select file:", error);
@@ -99,7 +80,7 @@ function SendPanel({ active }: { active: boolean }) {
 
   const handleFolderSelect = async () => {
     try {
-      const result = await invoke<PickedEntity | null>("pick_folder");
+      const result = await pickFolder();
       if (result) setSelection(result);
     } catch (error) {
       console.error("Failed to select folder:", error);
@@ -151,7 +132,7 @@ function SendPanel({ active }: { active: boolean }) {
         relayAddrHistory.addToHistory(config.relayAddr);
       }
 
-      setIsSending(true);
+      setTransfer({ phase: "starting" });
       await invoke("send_file", {
         fileUri: selection.pathOrUri,
         password: sendPassword,
@@ -159,6 +140,7 @@ function SendPanel({ active }: { active: boolean }) {
         port,
       });
     } catch (error) {
+      setTransfer({ phase: "idle" });
       console.error("Failed to send file:", error);
       showSnackbar(`Failed to send file: ${error}`, "error");
     }
@@ -167,9 +149,7 @@ function SendPanel({ active }: { active: boolean }) {
   const handleCancelSend = async () => {
     try {
       await invoke("cancel_send");
-      setIsSending(false);
-      setStatus("");
-      setProgress(0);
+      setTransfer({ phase: "idle" });
       showSnackbar("Transfer cancelled", "success");
     } catch (error) {
       console.error("Failed to cancel transfer:", error);
@@ -306,12 +286,17 @@ function SendPanel({ active }: { active: boolean }) {
         </Box>
       )}
 
-      {status && (
+      {transfer.phase !== "idle" && transfer.phase !== "starting" && (
         <Box>
           <Typography variant="body2" color="primary" sx={{ mb: 1 }}>
-            {status}
+            {transfer.phase === "ready" && "Waiting for connection..."}
+            {transfer.phase === "processing" && `Sending file... ${transfer.progress}%`}
+            {transfer.phase === "completed" && "Send completed!"}
           </Typography>
-          {progress > 0 && <LinearProgress variant="determinate" value={progress} />}
+          {transfer.phase === "processing" && transfer.progress > 0 && (
+            <LinearProgress variant="determinate" value={transfer.progress} />
+          )}
+          {transfer.phase === "completed" && <LinearProgress variant="determinate" value={100} />}
         </Box>
       )}
 

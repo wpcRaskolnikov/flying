@@ -5,7 +5,7 @@ import TextField from "@mui/material/TextField";
 import CloseIcon from "@mui/icons-material/Close";
 import FolderIcon from "@mui/icons-material/Folder";
 import FileIcon from "@mui/icons-material/InsertDriveFile";
-import type { PickedEntity } from "../contracts/filePicker";
+import type { PickedEntity } from "../services/filePicker";
 
 interface FileSelectionFieldProps {
   selection: PickedEntity | null;

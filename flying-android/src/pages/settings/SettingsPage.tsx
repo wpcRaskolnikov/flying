@@ -23,7 +23,7 @@ import {
   portAtom,
 } from "../../store";
 import { useAsyncAction, useSnackbar } from "../../hooks";
-import type { PickedEntity } from "../../contracts/filePicker";
+import { pickFolder } from "../../services/filePicker";
 
 import UpdateSection from "./UpdateSection";
 
@@ -172,7 +172,7 @@ function SettingsPage() {
 
   const handleFolderSelect = async () => {
     try {
-      const result = await invoke<PickedEntity | null>("pick_folder");
+      const result = await pickFolder();
       if (result) {
         setDefaultFolder(result.pathOrUri);
         showSnackbar("Default folder updated", "success");
