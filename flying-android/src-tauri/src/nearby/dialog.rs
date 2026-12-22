@@ -1,17 +1,11 @@
-#[cfg(target_os = "android")]
-use crate::nearby::EVENT_INCOMING_REQUEST;
-use crate::nearby::{IncomingTransferRequest, NearbyState};
-use std::sync::Arc;
+use crate::nearby::IncomingTransferRequest;
 use tauri::AppHandle;
-#[cfg(target_os = "android")]
-use tauri::Emitter;
-#[cfg(not(target_os = "android"))]
+#[cfg(desktop)]
 use tauri::Manager;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(target_os = "android")]
 use tauri_plugin_ble::PermissionState;
-#[cfg(not(target_os = "android"))]
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::oneshot;
 #[cfg(any(target_os = "windows", target_os = "android"))]
@@ -69,80 +63,62 @@ impl Drop for DialogOwner {
 
 pub(crate) async fn confirm_incoming_transfer(
     app: &AppHandle,
-    state: &Arc<NearbyState>,
     request: &IncomingTransferRequest<'_>,
 ) -> bool {
+    const TITLE: &str = "Incoming Nearby Transfer";
+    const ACCEPT: &str = "Accept";
+    const DECLINE: &str = "Decline";
+
     #[cfg(target_os = "android")]
     if overlay_granted(app).await {
         match app
             .android_overlay()
             .confirm(request.message())
-            .title("Incoming Nearby Transfer")
-            .ok_label("Accept")
-            .cancel_label("Decline")
+            .title(TITLE)
+            .ok_label(ACCEPT)
+            .cancel_label(DECLINE)
             .show()
             .await
         {
             Ok(accepted) => return accepted,
-            Err(e) => warn!("Could not show overlay, using in-app confirmation: {e}"),
+            Err(e) => warn!("Could not show overlay, using native dialog: {e}"),
         }
     }
 
-    let (tx, rx) = oneshot::channel();
-    state
-        .pending_incoming
-        .lock()
-        .unwrap()
-        .insert(request.request_id.to_owned(), tx);
-
-    #[cfg(target_os = "android")]
-    if app.emit(EVENT_INCOMING_REQUEST, &request).is_err() {
-        state
-            .pending_incoming
-            .lock()
-            .unwrap()
-            .remove(request.request_id);
-        return false;
+    #[cfg(desktop)]
+    let window = app.get_webview_window("main");
+    #[cfg(desktop)]
+    if let Some(window) = &window {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
     }
 
-    // Keep the owner alive across rx.await, including timeout and disconnect cancellation.
+    let dialog = app.dialog().message(request.message());
+    // Keep the owner alive until the response, timeout or disconnect.
     #[cfg(target_os = "windows")]
     let owner = DialogOwner::new(app);
-
-    #[cfg(not(target_os = "android"))]
-    {
-        let window = app.get_webview_window("main");
-        if let Some(window) = &window {
-            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
-        }
-        let dialog = app.dialog().message(request.message());
-        #[cfg(target_os = "windows")]
-        let dialog = match &owner {
-            Ok(owner) => dialog.parent(&owner.0),
-            Err(e) => {
-                warn!("Could not create Nearby dialog owner, using main window: {e}");
-                match window {
-                    Some(window) => dialog.parent(&window),
-                    None => dialog,
-                }
+    #[cfg(target_os = "windows")]
+    let dialog = match &owner {
+        Ok(owner) => dialog.parent(&owner.0),
+        Err(e) => {
+            warn!("Could not create Nearby dialog owner, using main window: {e}");
+            match window {
+                Some(window) => dialog.parent(&window),
+                None => dialog,
             }
-        };
-        let state = state.clone();
-        let request_id = request.request_id.to_owned();
-        dialog
-            .title("Incoming Nearby Transfer")
-            .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "Accept".to_string(),
-                "Decline".to_string(),
-            ))
-            .show(move |accepted| {
-                if let Some(tx) = state.pending_incoming.lock().unwrap().remove(&request_id) {
-                    let _ = tx.send(accepted);
-                }
-            });
-    }
+        }
+    };
 
+    let (tx, rx) = oneshot::channel();
+    dialog
+        .title(TITLE)
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            ACCEPT.into(),
+            DECLINE.into(),
+        ))
+        .show(move |accepted| {
+            let _ = tx.send(accepted);
+        });
     rx.await.unwrap_or(false)
 }
 

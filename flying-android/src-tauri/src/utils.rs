@@ -82,6 +82,5 @@ pub fn get_default_folder(app: tauri::AppHandle) -> Result<String, String> {
             .to_string_lossy()
             .to_string(),
     };
-    store.close_resource();
     Ok(path)
 }

@@ -12,28 +12,16 @@ import { Folder as FolderIcon, RestartAlt as ResetIcon } from "@mui/icons-materi
 import { invoke } from "@tauri-apps/api/core";
 
 import { getVersion } from "@tauri-apps/api/app";
+import * as autostart from "@tauri-apps/plugin-autostart";
 import { platform } from "@tauri-apps/plugin-os";
-import { objects } from "friendly-words";
 import { useAtom } from "jotai";
-import {
-  DEFAULT_PORT,
-  deviceNicknameAtom,
-  isValidPort,
-  nearbyEnabledAtom,
-  portAtom,
-} from "../../store";
+import { RESET } from "jotai/utils";
+import { deviceNicknameAtom, nearbyEnabledAtom, portAtom } from "../../store";
 import { useAsyncAction, useSnackbar } from "../../hooks";
 import { pickFolder } from "../../services/filePicker";
+import { fitsNickname, NICKNAME_BYTE_LIMIT } from "../../services/nickname";
 
 import UpdateSection from "./UpdateSection";
-
-const UTF8_ENCODER = new TextEncoder();
-const NICKNAME_BYTE_LIMIT = 12;
-
-function pickDeviceNickname(): string {
-  const names = objects.filter((name) => UTF8_ENCODER.encode(name).length <= NICKNAME_BYTE_LIMIT);
-  return names[Math.floor(Math.random() * names.length)];
-}
 
 type SettingFieldProps = {
   id: string;
@@ -44,8 +32,8 @@ type SettingFieldProps = {
   numeric?: boolean;
   validate: (value: string) => true | string;
   resetLabel: string;
-  save: (value: string) => Promise<string>;
-  reset: () => Promise<string>;
+  save: (value: string) => void | Promise<void>;
+  reset: () => void | Promise<void>;
 };
 
 function SettingField({
@@ -69,7 +57,8 @@ function SettingField({
   const restoreDefault = async () => {
     setResetting(true);
     try {
-      resetForm({ draft: await reset() });
+      await reset();
+      resetForm();
     } catch (error) {
       showSnackbar(`Failed to reset ${label}: ${error}`, "error");
     } finally {
@@ -80,7 +69,8 @@ function SettingField({
   const commit = handleSubmit(async ({ draft }) => {
     const next = numeric ? String(Number(draft)) : draft.trim();
     try {
-      resetForm({ draft: next === value ? value : await save(next) });
+      if (next === value) resetForm();
+      else await save(next);
     } catch (error) {
       showSnackbar(`Failed to save ${label}: ${error}`, "error");
     }
@@ -137,11 +127,53 @@ function SettingField({
   );
 }
 
+function AutostartSetting() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const { showSnackbar } = useSnackbar();
+
+  useEffect(() => {
+    let active = true;
+    autostart.isEnabled().then(
+      (value) => { if (active) setEnabled(value); },
+      (error) => { if (active) showSnackbar(`Failed to check autostart: ${error}`, "error"); },
+    );
+    return () => { active = false; };
+  }, [showSnackbar]);
+
+  const { pending, run: toggle } = useAsyncAction(async (checked: boolean) => {
+    try {
+      if (checked) await autostart.enable();
+      else await autostart.disable();
+      setEnabled(checked);
+      showSnackbar(checked ? "Autostart enabled" : "Autostart disabled", "success");
+    } catch (error) {
+      showSnackbar(`Failed to change autostart: ${error}`, "error");
+    }
+  });
+
+  return (
+    <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+      <Typography component="label" htmlFor="autostart" variant="subtitle1">
+        Launch at Startup
+      </Typography>
+      <Switch
+        id="autostart"
+        edge="end"
+        checked={enabled ?? false}
+        disabled={enabled === null || pending}
+        onChange={(e) => void toggle(e.target.checked)}
+      />
+    </Stack>
+  );
+}
+
 function SettingsPage() {
   const [defaultFolder, setDefaultFolder] = useState<string>("");
   const [port, setPort] = useAtom(portAtom);
   const [version, setVersion] = useState<string>("");
-  const [isAndroid] = useState(() => platform() === "android");
+  const [os] = useState(() => platform());
+  const isAndroid = os === "android";
+  const isDesktop = os === "windows" || os === "macos" || os === "linux";
   const [nearbyEnabled, setNearbyEnabled] = useAtom(nearbyEnabledAtom);
   const [deviceNickname, setDeviceNickname] = useAtom(deviceNicknameAtom);
   const { showSnackbar } = useSnackbar();
@@ -157,9 +189,9 @@ function SettingsPage() {
   }, []);
 
   const { pending: savingNearby, run: handleToggleNearby } = useAsyncAction(
-    async (nextEnabled: boolean) => {
+    async (enabled: boolean) => {
       try {
-        const enabled = await setNearbyEnabled(nextEnabled);
+        await setNearbyEnabled(enabled);
         showSnackbar(
           enabled ? "Nearby discovery enabled" : "Nearby discovery disabled",
           "success",
@@ -186,6 +218,15 @@ function SettingsPage() {
   return (
     <Stack spacing={2}>
       <Typography variant="h6" component="h1">Settings</Typography>
+
+      {isDesktop && (
+        <Stack spacing={0.5}>
+          <Typography variant="subtitle1" component="h2">
+            System
+          </Typography>
+          <AutostartSetting />
+        </Stack>
+      )}
 
       <Stack spacing={0.5}>
         <Typography variant="subtitle1" component="h2">
@@ -234,18 +275,16 @@ function SettingsPage() {
             hint="1–65535"
             numeric
             value={String(port)}
-            validate={(value) =>
-              (/^\d+$/.test(value) && isValidPort(Number(value))) || "Enter a port from 1 to 65535."
-            }
+            validate={(value) => {
+              const port = Number(value);
+              return (
+                (/^\d+$/.test(value) && port >= 1 && port <= 65535) ||
+                "Enter a port from 1 to 65535."
+              );
+            }}
             resetLabel="Reset port"
-            save={async (value) => {
-              await setPort(Number(value));
-              return value;
-            }}
-            reset={async () => {
-              if (port !== DEFAULT_PORT) await setPort(DEFAULT_PORT);
-              return String(DEFAULT_PORT);
-            }}
+            save={(value) => setPort(Number(value))}
+            reset={() => setPort(RESET)}
           />
         </Box>
       </Stack>
@@ -269,16 +308,16 @@ function SettingsPage() {
           id="device-nickname"
           label="Device Nickname"
           hint={`max ${NICKNAME_BYTE_LIMIT} bytes`}
-          value={deviceNickname ?? ""}
-          disabled={savingNearby || deviceNickname === null}
+          value={deviceNickname}
+          disabled={savingNearby}
           validate={(value) => {
             const name = value.trim();
             if (!name) return "Enter a nickname.";
-            return UTF8_ENCODER.encode(name).length <= NICKNAME_BYTE_LIMIT || `Use at most ${NICKNAME_BYTE_LIMIT} UTF-8 bytes.`;
+            return fitsNickname(name) || `Use at most ${NICKNAME_BYTE_LIMIT} UTF-8 bytes.`;
           }}
           resetLabel="New nickname"
           save={setDeviceNickname}
-          reset={() => setDeviceNickname(pickDeviceNickname())}
+          reset={() => setDeviceNickname(RESET)}
         />
       </Stack>
 

@@ -1,19 +1,17 @@
 import { useRef, useState } from "react";
 import { Alert, Stack, Typography } from "@mui/material";
 import type { PhysicalPosition } from "@tauri-apps/api/dpi";
-import { useAtomValue } from "jotai";
-import FileSelectionField from "../../components/FileSelectionField";
+import FileField from "../../components/FileField";
 import { useAsyncAction, useSnackbar } from "../../hooks";
 import { useFileDrop } from "../../hooks/useFileDrop";
 import { pickFile, pickFolder, type PickedEntity } from "../../services/filePicker";
-import { nearbyStateAtom } from "../../store";
 import DeviceCard from "./DeviceCard";
 import NearbyStatus from "./NearbyStatus";
 import { useNearby } from "./useNearby";
 
 function NearbyPage({ active }: { active: boolean }) {
-  const { isAndroid, peers, transfers, sendToPeer } = useNearby();
-  const isRunning = useAtomValue(nearbyStateAtom)?.running ?? false;
+  const { isAndroid, status, peers, transfers, sendToPeer, starting, startNearby, refreshState } =
+    useNearby();
   const [selection, setSelection] = useState<PickedEntity | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
@@ -62,9 +60,15 @@ function NearbyPage({ active }: { active: boolean }) {
 
   return (
     <Stack spacing={2}>
-      <NearbyStatus isAndroid={isAndroid} />
+      <NearbyStatus
+        isAndroid={isAndroid}
+        status={status}
+        starting={starting}
+        onStart={startNearby}
+        onRefresh={refreshState}
+      />
 
-      <FileSelectionField
+      <FileField
         selection={selection}
         disabled={busy}
         dropActive={isDragging && hoveredDeviceId === null}
@@ -79,7 +83,7 @@ function NearbyPage({ active }: { active: boolean }) {
         </Typography>
         {peers.length === 0 ? (
           <Alert severity="info">
-            {isRunning
+            {status?.running
               ? "Scanning for nearby Flying devices via Bluetooth…"
               : "Enable Nearby discovery to see devices around you."}
           </Alert>

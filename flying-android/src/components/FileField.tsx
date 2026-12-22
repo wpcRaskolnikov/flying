@@ -7,7 +7,7 @@ import FolderIcon from "@mui/icons-material/Folder";
 import FileIcon from "@mui/icons-material/InsertDriveFile";
 import type { PickedEntity } from "../services/filePicker";
 
-interface FileSelectionFieldProps {
+interface Props {
   selection: PickedEntity | null;
   disabled: boolean;
   dropActive: boolean;
@@ -16,14 +16,14 @@ interface FileSelectionFieldProps {
   onClear: () => void;
 }
 
-export default function FileSelectionField({
+export default function FileField({
   selection,
   disabled,
   dropActive,
   onSelectFile,
   onSelectFolder,
   onClear,
-}: FileSelectionFieldProps) {
+}: Props) {
   return (
     <Box
       sx={[

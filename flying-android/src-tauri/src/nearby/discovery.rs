@@ -123,8 +123,12 @@ pub(crate) async fn start_ble_internal(
     request_perms: bool,
 ) -> Result<(), String> {
     let mut slot = state.discovery.lock().await;
-    if !state.config.lock().unwrap().enabled || *state.running.borrow() {
-        return Ok(());
+    {
+        let config = state.config.lock().unwrap();
+        // On first launch the frontend supplies the nickname after startup.
+        if !config.enabled || config.device_name.is_empty() || *state.running.borrow() {
+            return Ok(());
+        }
     }
     let _ = release_discovery(&mut slot).await;
     let result = start_ble(app, state, request_perms).await;

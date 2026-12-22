@@ -38,6 +38,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main(app);
         }))
+        .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
 
@@ -87,7 +88,6 @@ pub fn run() {
             nearby::nearby_send_to_peer,
             nearby::nearby_open_overlay_settings,
             nearby::nearby_open_background_settings,
-            nearby::respond_incoming_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

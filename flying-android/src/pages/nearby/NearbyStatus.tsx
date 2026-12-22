@@ -11,29 +11,20 @@ import {
   Layers as OverlayIcon,
 } from "@mui/icons-material";
 import { invoke } from "@tauri-apps/api/core";
-import { useAtom, useSetAtom } from "jotai";
-import { useAsyncAction, useSnackbar } from "../../hooks";
-import { nearbyStateAtom, refreshNearbyStateAtom, type NearbyServiceState } from "../../store";
+import { useSnackbar } from "../../hooks";
+import type { ServiceStatus } from "./types";
 
-export default function NearbyStatus({ isAndroid }: { isAndroid: boolean }) {
-  const [serviceState, setServiceState] = useAtom(nearbyStateAtom);
-  const refreshState = useSetAtom(refreshNearbyStateAtom);
+interface Props {
+  isAndroid: boolean;
+  status: ServiceStatus | null;
+  starting: boolean;
+  onStart: () => void;
+  onRefresh: () => Promise<void>;
+}
+
+export default function NearbyStatus({ isAndroid, status: serviceState, starting, onStart, onRefresh }: Props) {
   const [batteryTipsOpen, setBatteryTipsOpen] = useState(false);
   const { showSnackbar } = useSnackbar();
-
-  const { pending: starting, run: handleStartNearby } = useAsyncAction(
-    async () => {
-      try {
-        const state = await invoke<NearbyServiceState>("nearby_start");
-        setServiceState(state);
-        if (state.running)
-          showSnackbar("Nearby BLE discovery started", "success");
-      } catch (error) {
-        showSnackbar(`Failed to start Nearby: ${error}`, "error");
-        await refreshState();
-      }
-    },
-  );
 
   const handleOpenBackgroundSettings = async () => {
     try {
@@ -47,11 +38,11 @@ export default function NearbyStatus({ isAndroid }: { isAndroid: boolean }) {
   const handleOpenOverlaySettings = useCallback(async () => {
     try {
       await invoke("nearby_open_overlay_settings");
-      await refreshState();
+      await onRefresh();
     } catch (error) {
       showSnackbar(`Failed to open overlay settings: ${error}`, "error");
     }
-  }, [refreshState, showSnackbar]);
+  }, [onRefresh, showSnackbar]);
 
   const isRunning = serviceState?.running ?? false;
   const background = serviceState?.backgroundStatus;
@@ -143,7 +134,7 @@ export default function NearbyStatus({ isAndroid }: { isAndroid: boolean }) {
               color="inherit"
               size="small"
               disabled={starting}
-              onClick={handleStartNearby}
+              onClick={onStart}
             >
               {starting ? (
                 <CircularProgress size={16} color="inherit" />

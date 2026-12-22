@@ -43,13 +43,13 @@ embassy-time = { version = "0.5", features = ["generic-queue-16"] }
 tauri-plugin-wifi = { path = "../plugins/tauri-plugin-wifi" }
 base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
-petname = "2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hostname = "0.4"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2.12", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
 tauri-plugin-process = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"

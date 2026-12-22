@@ -1,39 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { platform } from "@tauri-apps/plugin-os";
-import { useAtom, useSetAtom } from "jotai";
-import { useSnackbar } from "../../hooks";
-import { nearbyPeersAtom, refreshNearbyStateAtom, type NearbyPeerDto } from "../../store";
+import { useAsyncAction, useSnackbar } from "../../hooks";
+import { useSetAtom } from "jotai";
+import { nearbyEnabledAtom } from "../../store";
+import type { NearbyPeer, NearbyServiceState, NearbyTransfer, ServiceStatus } from "./types";
 
-interface NearbySendStatusEvent {
+interface SendStatusEvent extends NearbyTransfer {
   deviceId: string;
-  requestId: string;
-  status:
-    | "waiting"
-    | "connecting"
-    | "transferring"
-    | "completed"
-    | "rejected"
-    | "error";
-  progress: number | null;
-  channel: string | null;
-  message: string | null;
 }
 
-export type NearbyTransfer = {
-  status: NearbySendStatusEvent["status"];
-  progress: number;
-  channel: string | null;
-  message: string | null;
-};
-
 export function useNearby() {
-  const [peers, setPeers] = useAtom(nearbyPeersAtom);
-  const refreshState = useSetAtom(refreshNearbyStateAtom);
-  const [transfers, setTransfers] = useState<Record<string, NearbyTransfer>>(
-    {},
-  );
+  const [status, setStatus] = useState<ServiceStatus | null>(null);
+  const [peers, setPeers] = useState<NearbyPeer[]>([]);
+  const [transfers, setTransfers] = useState<Record<string, NearbyTransfer>>({});
+  const setNearbyEnabled = useSetAtom(nearbyEnabledAtom);
+  const revision = useRef(0);
   const { showSnackbar } = useSnackbar();
 
   const [isAndroid] = useState(() => {
@@ -41,6 +24,32 @@ export function useNearby() {
       return platform() === "android";
     } catch {
       return false;
+    }
+  });
+
+  const applyState = useCallback(({ peers, ...status }: NearbyServiceState) => {
+    revision.current++;
+    setStatus(status);
+    setPeers(peers);
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    const request = ++revision.current;
+    try {
+      const state = await invoke<NearbyServiceState>("nearby_get_state");
+      // A newer refresh or a command event supersedes this snapshot.
+      if (request === revision.current) applyState(state);
+    } catch (error) {
+      console.error("Failed to fetch nearby state:", error);
+    }
+  }, [applyState]);
+
+  const { pending: starting, run: startNearby } = useAsyncAction(async () => {
+    try {
+      const running = await setNearbyEnabled(true);
+      if (running) showSnackbar("Nearby BLE discovery started", "success");
+    } catch (error) {
+      showSnackbar(`Failed to start Nearby: ${error}`, "error");
     }
   });
 
@@ -56,70 +65,46 @@ export function useNearby() {
   );
 
   useEffect(() => {
-    refreshState();
-
     let active = true;
     const unlisteners: Array<() => void> = [];
 
-    const stateEvents = isAndroid
-      ? ["nearby-stopped", "nearby-availability-changed"]
-      : ["nearby-stopped"];
-    for (const name of stateEvents) {
-      listen(name, () => {
-        if (active) void refreshState();
+    function subscribe<T>(name: string, handle: (payload: T) => void) {
+      listen<T>(name, ({ payload }) => {
+        if (active) handle(payload);
       }).then((unlisten) => {
         if (active) unlisteners.push(unlisten);
         else unlisten();
       });
     }
 
-    listen<NearbyPeerDto[]>("nearby-peers-updated", (event) => {
-      if (!active) return;
-      setPeers(event.payload);
-    }).then((unlisten) => {
-      if (active) unlisteners.push(unlisten);
-      else unlisten();
-    });
-
-    listen<NearbySendStatusEvent>("nearby-send-status", (event) => {
-      if (!active) return;
-      const evt = event.payload;
-      setTransfers((prev) => ({
-        ...prev,
-        [evt.deviceId]: {
-          status: evt.status,
-          progress: evt.progress ?? 0,
-          channel: evt.channel,
-          message: evt.message,
-        },
-      }));
-      if (evt.status === "completed") {
+    subscribe("nearby-state-changed", applyState);
+    subscribe("nearby-stopped", refreshState);
+    subscribe("nearby-availability-changed", refreshState);
+    subscribe<NearbyPeer[]>("nearby-peers-updated", setPeers);
+    subscribe<SendStatusEvent>("nearby-send-status", ({ deviceId, ...transfer }) => {
+      setTransfers((prev) => ({ ...prev, [deviceId]: transfer }));
+      if (transfer.status === "completed") {
         showSnackbar("Nearby transfer complete", "success");
-      } else if (evt.status === "rejected") {
+      } else if (transfer.status === "rejected") {
         showSnackbar("Receiver declined the transfer", "info");
-      } else if (evt.status === "error") {
-        showSnackbar(evt.message || "Nearby transfer failed", "error");
+      } else if (transfer.status === "error") {
+        showSnackbar(transfer.message || "Nearby transfer failed", "error");
       }
-    }).then((unlisten) => {
-      if (active) unlisteners.push(unlisten);
-      else unlisten();
     });
 
+    void refreshState();
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void refreshState();
-      }
+      if (document.visibilityState === "visible") void refreshState();
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       active = false;
+      revision.current++;
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      for (const unlisten of unlisteners) {
-        unlisten();
-      }
+      for (const unlisten of unlisteners) unlisten();
     };
-  }, [isAndroid, refreshState, setPeers, showSnackbar]);
+  }, [applyState, refreshState, showSnackbar]);
 
-  return { isAndroid, peers, transfers, sendToPeer };
+  return { isAndroid, status, peers, transfers, sendToPeer, starting, startNearby, refreshState };
 }

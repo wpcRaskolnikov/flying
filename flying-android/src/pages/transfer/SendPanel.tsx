@@ -13,7 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
-import FileSelectionField from "../../components/FileSelectionField";
+import FileField from "../../components/FileField";
 import { portAtom } from "../../store";
 import { useHistory, usePassphrase, useSnackbar } from "../../hooks";
 import { useFileDrop } from "../../hooks/useFileDrop";
@@ -158,7 +158,7 @@ function SendPanel({ active }: { active: boolean }) {
 
   return (
     <Stack spacing={2}>
-      <FileSelectionField
+      <FileField
         selection={selection}
         disabled={isSending}
         dropActive={isDragging}

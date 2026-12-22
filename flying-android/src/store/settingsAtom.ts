@@ -1,61 +1,79 @@
-import { atom } from "jotai";
-
+import { atom, getDefaultStore } from "jotai/vanilla";
+import { RESET } from "jotai/vanilla/utils";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { load } from "@tauri-apps/plugin-store";
-import { nearbyStateAtom, type NearbyServiceState } from "./nearbyAtom";
+import { pickDeviceNickname } from "../services/nickname";
 
-export const settingsStore = load("settings.json");
-export const DEFAULT_PORT = 3290;
+const settingsStore = await load("settings.json");
 
-export function isValidPort(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
-}
+function atomWithSettings<T>(key: string, initialValue: T) {
+  const base = atom(initialValue);
 
-function atomWithSettings<T>(
-  key: string,
-  defaultValue: T,
-  isValid: (value: unknown) => value is T,
-) {
-  const base = atom<T | null>(null);
-  base.onMount = (setValue) => {
-    settingsStore
-      .then((store) => store.get<unknown>(key))
-      .then((value) => {
-        if (isValid(value)) setValue((current: T | null) => current ?? value);
-      })
-      .catch((error) => console.error(`Failed to load ${key}:`, error));
-  };
+  (async () => {
+    const stored = await settingsStore.get<T>(key);
+    if (stored !== null && stored !== undefined) {
+      getDefaultStore().set(base, stored);
+    }
+  })();
 
   return atom(
-    (get) => get(base) ?? defaultValue,
-    async (_get, set, value: T) => {
-      if (!isValid(value)) throw new Error(`Invalid value for ${key}.`);
-      const store = await settingsStore;
-      await store.set(key, value);
-      await store.save();
-      set(base, value);
+    (get) => get(base),
+    (get, set, update: T | ((prev: T) => T) | typeof RESET) => {
+      set(base, update === RESET ? initialValue : update);
+      return settingsStore.set(key, get(base));
     },
   );
 }
 
-export const portAtom = atomWithSettings("port", DEFAULT_PORT, isValidPort);
+function nearbyEnabledSetting() {
+  const base = atomWithSettings("nearby_enabled", true);
 
-type NearbySettings = Pick<NearbyServiceState, "enabled" | "deviceName">;
+  // Android can stop discovery from the notification without a frontend command.
+  base.onMount = (setEnabled) => {
+    const unlisten = listen("nearby-stopped", () => setEnabled(false));
+    return () => {
+      unlisten.then((stop) => stop());
+    };
+  };
 
-const updateNearbySettingsAtom = atom(null, async (_get, set, patch: Partial<NearbySettings>) => {
-  const updated = await invoke<NearbyServiceState>("update_nearby_config", patch);
-  set(nearbyStateAtom, updated);
-  return updated;
-});
+  return atom(
+    (get) => get(base),
+    async (get, set, enabled: boolean) => {
+      const state = await invoke<{ running: boolean }>(enabled ? "nearby_start" : "nearby_stop");
+      if (get(base) !== enabled) await set(base, enabled);
+      return state.running;
+    },
+  );
+}
 
-export const nearbyEnabledAtom = atom(
-  (get) => get(nearbyStateAtom)?.enabled ?? true,
-  async (_get, set, enabled: boolean) =>
-    (await set(updateNearbySettingsAtom, { enabled })).enabled,
-);
+function deviceNicknameSetting() {
+  const key = "nearby_device_name";
+  const initialName = pickDeviceNickname();
+  const base = atom(initialName);
 
-export const deviceNicknameAtom = atom(
-  (get) => get(nearbyStateAtom)?.deviceName ?? null,
-  async (_get, set, deviceName: string) =>
-    (await set(updateNearbySettingsAtom, { deviceName })).deviceName,
-);
+  async function saveNickname(deviceName: string) {
+    const state = await invoke<{ deviceName: string }>("update_nearby_config", { deviceName });
+    await settingsStore.set(key, state.deviceName);
+    return state.deviceName;
+  }
+
+  (async () => {
+    const stored = await settingsStore.get<string>(key);
+    const store = getDefaultStore();
+    if (store.get(base) !== initialName) return;
+    store.set(base, stored?.trim() ?? (await saveNickname(initialName)));
+  })().catch((error) => console.error("Failed to initialize Nearby nickname:", error));
+
+  return atom(
+    (get) => get(base),
+    async (_get, set, value: string | typeof RESET) => {
+      const deviceName = value === RESET ? pickDeviceNickname() : value;
+      set(base, await saveNickname(deviceName));
+    },
+  );
+}
+
+export const portAtom = atomWithSettings("port", 3290);
+export const nearbyEnabledAtom = nearbyEnabledSetting();
+export const deviceNicknameAtom = deviceNicknameSetting();

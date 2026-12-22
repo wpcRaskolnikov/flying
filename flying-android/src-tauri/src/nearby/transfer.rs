@@ -36,7 +36,6 @@ const DECISION_TIMEOUT: Duration = INCOMING_CONFIRM_TIMEOUT
 pub(crate) enum SignalMessage {
     TransferOffer {
         request_id: String,
-        sender_device_id: String,
         sender_name: String,
         sender_os: String,
         wifi: WifiRoles,
@@ -89,10 +88,7 @@ pub(crate) async fn send_to_peer(
     let (file_name, total_size, is_folder) = inspect_outbound_item(&app, &file_uri).await?;
     let request_id = Uuid::new_v4().to_string();
 
-    let (sender_device_id, sender_name) = {
-        let cfg = state.config.lock().unwrap();
-        (cfg.device_id.clone(), cfg.device_name.clone())
-    };
+    let sender_name = state.config.lock().unwrap().device_name.clone();
 
     let req_id_ret = request_id.clone();
     let state_clone = state.clone();
@@ -102,7 +98,6 @@ pub(crate) async fn send_to_peer(
     tauri::async_runtime::spawn(async move {
         let request = IncomingTransferRequest {
             request_id: &request_id,
-            sender_device_id: &sender_device_id,
             sender_name: &sender_name,
             sender_os: local_os_name(),
             file_name: &file_name,
@@ -134,7 +129,6 @@ pub(crate) async fn handle_inbound_signal(
 ) {
     let Ok(SignalMessage::TransferOffer {
         request_id,
-        sender_device_id,
         sender_name,
         sender_os,
         wifi,
@@ -155,7 +149,6 @@ pub(crate) async fn handle_inbound_signal(
     };
     let request = IncomingTransferRequest {
         request_id: &request_id,
-        sender_device_id: &sender_device_id,
         sender_name: &sender_name,
         sender_os: &sender_os,
         file_name: &file_name,
@@ -297,19 +290,21 @@ impl Transfer<'_> {
             } => {
                 let sender_wifi = *sender_wifi;
                 let public_key = *public_key;
-                let id = self.request.request_id;
                 #[cfg(target_os = "android")]
-                self.app
-                    .state::<NearbyService>()
-                    .update(id, true, "waiting", None);
+                self.app.state::<NearbyService>().update(
+                    self.request.request_id,
+                    true,
+                    "waiting",
+                    None,
+                );
                 let accepted = tokio::select! {
                     result = tokio::time::timeout(
                         INCOMING_CONFIRM_TIMEOUT,
-                        confirm_incoming_transfer(self.app, state, &self.request),
+                        confirm_incoming_transfer(self.app, &self.request),
                     ) => result.unwrap_or(false),
                     _ = channel.closed() => false,
                 };
-                state.pending_incoming.lock().unwrap().remove(id);
+
                 if !accepted || !*state.running.borrow() {
                     if let Direction::Receive { channel, .. } = &self.direction {
                         decline(channel, None).await;
@@ -423,7 +418,6 @@ impl Transfer<'_> {
         let (private, public) = generate_x25519_keypair()?;
         let offer = SignalMessage::TransferOffer {
             request_id: req.request_id.into(),
-            sender_device_id: req.sender_device_id.into(),
             sender_name: req.sender_name.into(),
             sender_os: req.sender_os.into(),
             wifi,

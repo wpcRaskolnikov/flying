@@ -23,7 +23,7 @@ import {
   NearbyPage,
 } from "./pages";
 import { SnackbarProvider } from "./hooks";
-import IncomingTransferDialog from "./components/IncomingTransferDialog";
+import NearbyDialog from "./components/NearbyDialog";
 
 const tabs = [
   { label: "Discover", icon: <SearchIcon />, component: DiscoverPage },
@@ -73,7 +73,7 @@ function App() {
               </Box>
             ))}
           </Box>
-          <IncomingTransferDialog />
+          <NearbyDialog />
         </SnackbarProvider>
 
         {/* Bottom Navigation */}

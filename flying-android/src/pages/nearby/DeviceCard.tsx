@@ -1,10 +1,9 @@
 import type { Ref } from "react";
 import { Box, Card, CardActionArea, Chip, LinearProgress, Stack, Typography } from "@mui/material";
 import { DevicesOther as DeviceIcon, Smartphone as MobileIcon } from "@mui/icons-material";
-import type { NearbyPeerDto } from "../../store";
-import type { NearbyTransfer } from "./useNearby";
+import type { NearbyPeer, NearbyTransfer } from "./types";
 
-const deviceIcons: Record<NearbyPeerDto["kind"], typeof DeviceIcon> = {
+const deviceIcons: Record<NearbyPeer["kind"], typeof DeviceIcon> = {
   mobile: MobileIcon,
   unknown: DeviceIcon,
 };
@@ -29,7 +28,7 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
           color={transfer.status === "error" ? "error" : "text.secondary"}
         >
           {labels[transfer.status]}
-          {transfer.status === "transferring" && ` ${transfer.progress}%`}
+          {transfer.status === "transferring" && ` ${transfer.progress ?? 0}%`}
           {transfer.status === "error" &&
             transfer.message &&
             `: ${transfer.message}`}
@@ -48,7 +47,7 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
         <LinearProgress
           aria-label="Transfer progress"
           variant="determinate"
-          value={transfer.progress}
+          value={transfer.progress ?? 0}
         />
       )}
     </Stack>
@@ -57,7 +56,7 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
 
 interface DeviceCardProps {
   ref: Ref<HTMLDivElement>;
-  peer: NearbyPeerDto;
+  peer: NearbyPeer;
   transfer?: NearbyTransfer;
   busy: boolean;
   isDropTarget: boolean;

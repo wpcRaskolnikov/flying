@@ -8,9 +8,7 @@ mod identity;
 mod peers;
 mod transfer;
 
-use config::{
-    KEY_DEVICE_NAME, KEY_NEARBY_ENABLED, NearbyConfig, load_or_init_config, save_setting,
-};
+use config::{NearbyConfig, load_config};
 #[cfg(target_os = "android")]
 use dialog::overlay_granted;
 pub(crate) use discovery::ScanVisibility;
@@ -22,15 +20,14 @@ use transfer::SignalMessage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 use tauri_plugin_ble::{BleExt, PermissionState};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
+const EVENT_STATE_CHANGED: &str = "nearby-state-changed";
 pub const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
-#[cfg(target_os = "android")]
-pub const EVENT_INCOMING_REQUEST: &str = "incoming-transfer-request";
 pub const EVENT_SEND_STATUS: &str = "nearby-send-status";
 pub const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
 
@@ -39,7 +36,6 @@ pub const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
 pub struct NearbyServiceState {
     pub enabled: bool,
     pub running: bool,
-    pub device_id: String,
     pub device_name: String,
     pub bluetooth_enabled: bool,
     pub permissions_granted: bool,
@@ -50,11 +46,8 @@ pub struct NearbyServiceState {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct IncomingTransferRequest<'a> {
     request_id: &'a str,
-    sender_device_id: &'a str,
     sender_name: &'a str,
     sender_os: &'a str,
     file_name: &'a str,
@@ -93,7 +86,7 @@ pub struct NearbyState {
     last_error: StdMutex<Option<String>>,
     discovery: AsyncMutex<Option<Discovery>>,
     peers: StdMutex<HashMap<String, TrackedPeer>>,
-    pending_incoming: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
+
     // Changing Wi-Fi networks would interrupt another transfer.
     transfer_lock: Arc<AsyncMutex<()>>,
     active_outbound_peer: StdMutex<Option<String>>,
@@ -102,12 +95,12 @@ pub struct NearbyState {
 impl NearbyState {
     pub fn new(app: &AppHandle) -> Self {
         Self {
-            config: StdMutex::new(load_or_init_config(app)),
+            config: StdMutex::new(load_config(app)),
             running: watch::channel(false).0,
             last_error: StdMutex::new(None),
             discovery: AsyncMutex::new(None),
             peers: StdMutex::new(HashMap::new()),
-            pending_incoming: StdMutex::new(HashMap::new()),
+
             transfer_lock: Arc::new(AsyncMutex::new(())),
             active_outbound_peer: StdMutex::new(None),
         }
@@ -141,10 +134,9 @@ pub async fn nearby_start(
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
     state.config.lock().unwrap().enabled = true;
-    save_setting(&app, KEY_NEARBY_ENABLED, true);
 
-    start_ble_internal(&app, state.inner(), true).await?;
-    build_service_state(&app, state.inner()).await
+    let result = start_ble_internal(&app, state.inner(), true).await;
+    publish_service_state(&app, state.inner(), result).await
 }
 
 #[tauri::command]
@@ -153,10 +145,9 @@ pub async fn nearby_stop(
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
     state.config.lock().unwrap().enabled = false;
-    save_setting(&app, KEY_NEARBY_ENABLED, false);
 
-    stop_ble_internal(&app, state.inner()).await?;
-    build_service_state(&app, state.inner()).await
+    let result = stop_ble_internal(&app, state.inner()).await;
+    publish_service_state(&app, state.inner(), result).await
 }
 
 #[tauri::command]
@@ -183,7 +174,6 @@ pub async fn update_nearby_config(
                 return Err("Android BLE nicknames cannot contain control characters".into());
             }
             if !trimmed.is_empty() && trimmed != cfg.device_name {
-                save_setting(&app, KEY_DEVICE_NAME, trimmed.as_str());
                 cfg.device_name = trimmed;
                 name_changed = true;
             }
@@ -192,22 +182,24 @@ pub async fn update_nearby_config(
             && en != cfg.enabled
         {
             cfg.enabled = en;
-            save_setting(&app, KEY_NEARBY_ENABLED, en);
             desired_enabled = Some(en);
         }
     }
 
-    match desired_enabled {
-        Some(false) => stop_ble_internal(&app, state.inner()).await?,
-        Some(true) => start_ble_internal(&app, state.inner(), true).await?,
+    let result = match desired_enabled {
+        Some(false) => stop_ble_internal(&app, state.inner()).await,
+        Some(true) => start_ble_internal(&app, state.inner(), true).await,
         None if name_changed && *state.running.borrow() => {
-            release_discovery(&mut *state.discovery.lock().await).await?;
-            start_ble_internal(&app, state.inner(), false).await?;
+            let stopped = release_discovery(&mut *state.discovery.lock().await).await;
+            match stopped {
+                Ok(()) => start_ble_internal(&app, state.inner(), false).await,
+                Err(error) => Err(error),
+            }
         }
-        None => {}
-    }
+        None => Ok(()),
+    };
 
-    build_service_state(&app, state.inner()).await
+    publish_service_state(&app, state.inner(), result).await
 }
 
 #[tauri::command]
@@ -232,21 +224,6 @@ pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub async fn respond_incoming_transfer(
-    state: State<'_, Arc<NearbyState>>,
-    request_id: String,
-    accept: bool,
-) -> Result<(), String> {
-    let tx = state.pending_incoming.lock().unwrap().remove(&request_id);
-    if let Some(sender) = tx {
-        let _ = sender.send(accept);
-        Ok(())
-    } else {
-        Err("Transfer request has expired or was already handled".to_string())
-    }
-}
-
-#[tauri::command]
 pub async fn nearby_send_to_peer(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
@@ -254,6 +231,17 @@ pub async fn nearby_send_to_peer(
     file_uri: String,
 ) -> Result<String, String> {
     transfer::send_to_peer(app, state.inner(), device_id, file_uri).await
+}
+
+async fn publish_service_state(
+    app: &AppHandle,
+    state: &Arc<NearbyState>,
+    result: Result<(), String>,
+) -> Result<NearbyServiceState, String> {
+    // Report the applied configuration even if BLE could not start or stop.
+    let snapshot = build_service_state(app, state).await?;
+    let _ = app.emit(EVENT_STATE_CHANGED, &snapshot);
+    result.map(|()| snapshot)
 }
 
 async fn build_service_state(
@@ -269,9 +257,9 @@ async fn build_service_state(
         .capabilities()
         .await
         .is_ok_and(|caps| caps.enabled);
-    let (enabled, device_id, device_name) = {
+    let (enabled, device_name) = {
         let cfg = state.config.lock().unwrap();
-        (cfg.enabled, cfg.device_id.clone(), cfg.device_name.clone())
+        (cfg.enabled, cfg.device_name.clone())
     };
     let running = *state.running.borrow();
     #[cfg(target_os = "android")]
@@ -283,7 +271,6 @@ async fn build_service_state(
     Ok(NearbyServiceState {
         enabled,
         running,
-        device_id,
         device_name,
         bluetooth_enabled,
         permissions_granted,
