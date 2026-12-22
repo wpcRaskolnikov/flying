@@ -77,7 +77,6 @@ pub fn run() {
             sender::cancel_send,
             receiver::receive_file,
             receiver::cancel_receive,
-            utils::generate_password,
             utils::get_default_folder,
             collab_server::start_collab_server,
             collab_server::stop_collab_server,

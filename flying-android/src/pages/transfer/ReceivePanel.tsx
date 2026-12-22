@@ -15,15 +15,14 @@ import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
 import { portAtom } from "../../store";
-import { useHistory, useSnackbar } from "../../hooks";
+import { useHistory, usePassphrase, useSnackbar } from "../../hooks";
 import { pickFolder, type PickedEntity } from "../../services/filePicker";
 import type { ConnectionConfig, TransferState, TransferStatus } from "./types";
 import AddressInput from "./AddressInput";
-import { usePassword } from "./usePassword";
 
 function ReceivePanel() {
   const [outputDir, setOutputDir] = useState<PickedEntity | null>(null);
-  const { password, setPassword, generatePassword, copyPassword } = usePassword();
+  const password = usePassphrase(3);
   const [config, setConfig] = useState<ConnectionConfig>({ mode: "connect", connectIp: "" });
   const connectIpHistory = useHistory("connectIp");
   const relayAddrHistory = useHistory("relayAddr");
@@ -112,15 +111,15 @@ function ReceivePanel() {
       return;
     }
 
-    let receivePassword = password.trim();
+    let receivePassword = password.value.trim();
 
     if (
       (config.mode === "listen" || config.mode === "relay_listen") &&
       !receivePassword
     ) {
-      receivePassword = await generatePassword();
-    }
-    if (!receivePassword) {
+      receivePassword = password.generate();
+      if (!receivePassword) return;
+    } else if (!receivePassword) {
       showSnackbar("Please enter or generate a password", "error");
       return;
     }
@@ -189,20 +188,20 @@ function ReceivePanel() {
           fullWidth
           label="Password"
           placeholder="Enter or generate password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          value={password.value}
+          onChange={(e) => password.setValue(e.target.value)}
           disabled={isReceiving}
           type="text"
         />
         <IconButton
-          onClick={generatePassword}
+          onClick={password.generate}
           color="primary"
           disabled={isReceiving}
           title="Generate password"
         >
           <AutorenewIcon />
         </IconButton>
-        <IconButton onClick={copyPassword} color="primary" title="Copy password">
+        <IconButton onClick={() => password.copy()} color="primary" title="Copy password">
           <CopyIcon />
         </IconButton>
       </Box>

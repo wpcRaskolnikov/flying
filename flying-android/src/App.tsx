@@ -19,7 +19,7 @@ import {
   DiscoverPage,
   TransferPage,
   SettingsPage,
-  CollabEditPage,
+  CollabPage,
   NearbyPage,
 } from "./pages";
 import { SnackbarProvider } from "./hooks";
@@ -29,7 +29,7 @@ const tabs = [
   { label: "Discover", icon: <SearchIcon />, component: DiscoverPage },
   { label: "Transfer", icon: <TransferIcon />, component: TransferPage },
   { label: "Nearby", icon: <RadarIcon />, component: NearbyPage },
-  { label: "Collab", icon: <EditIcon />, component: CollabEditPage },
+  { label: "Collab", icon: <EditIcon />, component: CollabPage },
   { label: "Settings", icon: <SettingsIcon />, component: SettingsPage },
 ];
 

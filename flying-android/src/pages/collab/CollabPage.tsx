@@ -30,39 +30,16 @@ import {
   Person as PersonIcon,
   Delete as DeleteIcon,
 } from "@mui/icons-material";
-import { useCodeMirror } from "@uiw/react-codemirror";
-import type { Extension } from "@codemirror/state";
-import type { Text as YText } from "yjs";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "@tauri-apps/api/core";
-import { useSnackbar, useYjsCollab, useHistory } from "../hooks";
-import type { SessionConfig } from "../hooks";
-import { predicates, objects } from "friendly-words";
+import { useHistory, usePassphrase, useSnackbar } from "../../hooks";
+import CollabEditor from "./CollabEditor";
+import { useCollab, type SessionConfig } from "./useCollab";
 
 const DEFAULT_PORT = 18080;
 
-function CollabEditor({ text, extensions }: { text: YText; extensions: Extension[] }) {
-  const { setContainer } = useCodeMirror({
-    extensions,
-    height: "100%",
-    theme: "light",
-    basicSetup: true,
-    initialState: {
-      get json() {
-        return {
-          doc: text.toString(),
-          selection: { ranges: [{ anchor: 0, head: 0 }], main: 0 },
-        };
-      },
-    },
-  });
-
-  return <div className="cm-theme-light" ref={setContainer} />;
-}
-
-function CollabEditPage() {
+function CollabPage() {
   const [isServerRunning, setIsServerRunning] = useState(false);
-  const [roomName, setRoomName] = useState("");
+  const roomName = usePassphrase(2);
   const [userName, setUserName] = useState("");
   const [serverAddr, setServerAddr] = useState("");
   const [useWss, setUseWss] = useState(false);
@@ -72,7 +49,7 @@ function CollabEditPage() {
   const { showSnackbar } = useSnackbar();
   const serverAddrHistory = useHistory("collab-serverAddr");
 
-  const { peers, status, text, extensions } = useYjsCollab(activeSession);
+  const { peers, status, collabDoc } = useCollab(activeSession);
   const currentRoom = activeSession?.room ?? "";
   const inRoom = status === "connected";
 
@@ -104,7 +81,7 @@ function CollabEditPage() {
       showSnackbar("Please enter server address", "error");
       return;
     }
-    if (!roomName.trim()) {
+    if (!roomName.value.trim()) {
       showSnackbar("Please enter a room name", "error");
       return;
     }
@@ -117,7 +94,7 @@ function CollabEditPage() {
     serverAddrHistory.addToHistory(serverAddr);
     setActiveSession({
       serverUrl: `${protocol}://${serverAddr.trim()}`,
-      room: roomName.trim(),
+      room: roomName.value.trim(),
       name: userName.trim(),
     });
   };
@@ -125,18 +102,6 @@ function CollabEditPage() {
   const handleLeaveRoom = () => {
     setActiveSession(null);
     showSnackbar("Left the room", "info");
-  };
-
-  const handleCopyRoomName = async () => {
-    if (!currentRoom) return;
-    await writeText(currentRoom);
-    showSnackbar("Room name copied", "success");
-  };
-
-  const generateRoomName = () => {
-    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
-    setRoomName(`${pick(predicates)}-${pick(objects)}`.toLowerCase());
-    showSnackbar("Room name generated", "success");
   };
 
   // --- Join screen ---
@@ -221,18 +186,18 @@ function CollabEditPage() {
             fullWidth
             label="Room Name"
             placeholder="Enter or create a room"
-            value={roomName}
-            onChange={(e) => setRoomName(e.target.value)}
+            value={roomName.value}
+            onChange={(e) => roomName.setValue(e.target.value)}
           />
           <IconButton
-            onClick={generateRoomName}
+            onClick={roomName.generate}
             color="primary"
             title="Generate room name"
           >
             <AutorenewIcon />
           </IconButton>
           <IconButton
-            onClick={handleCopyRoomName}
+            onClick={() => roomName.copy()}
             color="primary"
             title="Copy room name"
           >
@@ -276,7 +241,7 @@ function CollabEditPage() {
         elevation={0}
         sx={{ borderBottom: "1px solid", borderColor: "divider" }}
       >
-        <Toolbar variant="dense">
+        <Toolbar variant="dense" sx={{ flexWrap: "wrap", rowGap: 0.5 }}>
           <Chip
             size="small"
             icon={<GroupIcon />}
@@ -290,7 +255,7 @@ function CollabEditPage() {
               {currentRoom}
             </Typography>
             <Tooltip title="Copy room name">
-              <IconButton size="small" onClick={handleCopyRoomName}>
+              <IconButton size="small" onClick={() => roomName.copy(currentRoom)}>
                 <CopyIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -354,12 +319,10 @@ function CollabEditPage() {
 
       {/* Editor */}
       <Box sx={{ flexGrow: 1, overflow: "visible" }}>
-        {text && (
-          <CollabEditor key={currentRoom} text={text} extensions={extensions} />
-        )}
+        {collabDoc && <CollabEditor key={currentRoom} {...collabDoc} />}
       </Box>
     </Stack>
   );
 }
 
-export default CollabEditPage;
+export default CollabPage;

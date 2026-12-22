@@ -15,16 +15,15 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAtomValue } from "jotai";
 import FileSelectionField from "../../components/FileSelectionField";
 import { portAtom } from "../../store";
-import { useHistory, useSnackbar } from "../../hooks";
+import { useHistory, usePassphrase, useSnackbar } from "../../hooks";
 import { useFileDrop } from "../../hooks/useFileDrop";
 import { pickFile, pickFolder, type PickedEntity } from "../../services/filePicker";
 import type { ConnectionConfig, TransferState, TransferStatus } from "./types";
 import AddressInput from "./AddressInput";
-import { usePassword } from "./usePassword";
 
 function SendPanel({ active }: { active: boolean }) {
   const [selection, setSelection] = useState<PickedEntity | null>(null);
-  const { password, setPassword, generatePassword, copyPassword } = usePassword();
+  const password = usePassphrase(3);
   const [config, setConfig] = useState<ConnectionConfig>({ mode: "connect", connectIp: "" });
   const connectIpHistory = useHistory("connectIp");
   const relayAddrHistory = useHistory("relayAddr");
@@ -112,15 +111,15 @@ function SendPanel({ active }: { active: boolean }) {
       return;
     }
 
-    let sendPassword = password.trim();
+    let sendPassword = password.value.trim();
 
     if (
       (config.mode === "listen" || config.mode === "relay_listen") &&
       !sendPassword
     ) {
-      sendPassword = await generatePassword();
-    }
-    if (!sendPassword) {
+      sendPassword = password.generate();
+      if (!sendPassword) return;
+    } else if (!sendPassword) {
       showSnackbar("Please enter or generate a password", "error");
       return;
     }
@@ -173,20 +172,20 @@ function SendPanel({ active }: { active: boolean }) {
           fullWidth
           label="Password"
           placeholder="Enter or generate password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          value={password.value}
+          onChange={(e) => password.setValue(e.target.value)}
           disabled={isSending}
           type="text"
         />
         <IconButton
-          onClick={generatePassword}
+          onClick={password.generate}
           color="primary"
           disabled={isSending}
           title="Generate password"
         >
           <AutorenewIcon />
         </IconButton>
-        <IconButton onClick={copyPassword} color="primary" title="Copy password">
+        <IconButton onClick={() => password.copy()} color="primary" title="Copy password">
           <CopyIcon />
         </IconButton>
       </Box>

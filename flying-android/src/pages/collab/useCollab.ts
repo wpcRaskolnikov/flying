@@ -1,8 +1,7 @@
 import { useState, useEffect } from "react";
-import { yCollab } from "y-codemirror.next";
 import { Doc, UndoManager, type Text as YText } from "yjs";
 import { WebsocketProvider } from "y-websocket";
-import { useSnackbar } from "./useSnackbar";
+import { useSnackbar } from "../../hooks";
 
 export interface Peer {
   id: number;
@@ -31,26 +30,28 @@ export interface SessionConfig {
   name: string;
 }
 
+export interface CollabDocument {
+  text: YText;
+  awareness: WebsocketProvider["awareness"];
+  undoManager: UndoManager;
+}
+
 export type ConnectionStatus =
   "idle" | "connecting" | "connected" | "disconnected";
 
-export function useYjsCollab(session: SessionConfig | null) {
+export function useCollab(session: SessionConfig | null) {
   const { showSnackbar } = useSnackbar();
 
-  const [text, setText] = useState<YText | null>(null);
+  const [collabDoc, setCollabDoc] = useState<CollabDocument | null>(null);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [status, setStatus] = useState<ConnectionStatus>("idle");
-  const [collabExt, setCollabExt] = useState<ReturnType<typeof yCollab> | null>(
-    null,
-  );
 
   useEffect(() => {
     const serverUrl = session?.serverUrl ?? "";
     const room = session?.room ?? "";
     const name = session?.name ?? "";
 
-    setCollabExt(null);
-    setText(null);
+    setCollabDoc(null);
     setPeers([]);
     setStatus(serverUrl && room && name ? "connecting" : "idle");
 
@@ -68,9 +69,7 @@ export function useYjsCollab(session: SessionConfig | null) {
       colorLight: uc.light,
     });
 
-    const ext = yCollab(ytext, provider.awareness, { undoManager });
-    setCollabExt(ext);
-    setText(ytext);
+    setCollabDoc({ text: ytext, awareness: provider.awareness, undoManager });
 
     const updatePeers = () => {
       const states = provider.awareness.getStates();
@@ -116,10 +115,5 @@ export function useYjsCollab(session: SessionConfig | null) {
     };
   }, [session, showSnackbar]);
 
-  return {
-    peers,
-    status,
-    text,
-    extensions: collabExt ? [collabExt] : [],
-  };
+  return { peers, status, collabDoc };
 }
