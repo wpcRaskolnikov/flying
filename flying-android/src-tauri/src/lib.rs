@@ -1,10 +1,7 @@
 mod collab_server;
 mod discovery;
 mod file_picker;
-mod hotspot;
 mod nearby;
-#[cfg(target_os = "android")]
-mod nearby_service;
 mod receiver;
 mod room_manager;
 mod sender;
@@ -53,7 +50,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_android_fs::init())
         .plugin(tauri_plugin_android_overlay::init())
-        .plugin(nearby_service::init());
+        .plugin(nearby::init_service());
 
     builder
         .manage(nearby::ScanVisibility::default())

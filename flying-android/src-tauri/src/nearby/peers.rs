@@ -1,4 +1,6 @@
-use crate::nearby::{EVENT_PEERS_UPDATED, NearbyPeerDto, NearbyState, identity::DeviceKind};
+use crate::nearby::{
+    NearbyPeerDto, NearbyState, events::EVENT_PEERS_UPDATED, identity::DeviceKind,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

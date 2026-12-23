@@ -17,14 +17,13 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WifiRoles {
     host: bool,
     join: bool,
 }
 
 impl WifiRoles {
-    /// Ask for Wi-Fi access only on an explicit send or after accepting an offer.
     pub async fn prepare(app: &AppHandle) -> Result<Self, String> {
         timeout(PREPARE_TIMEOUT, async {
             let wifi = app.wifi();
@@ -33,11 +32,12 @@ impl WifiRoles {
             {
                 return Err(tauri_plugin_wifi::Error::PermissionDenied);
             }
+
             let caps = wifi.capabilities().await?;
             if !caps.has_adapter {
                 return Err(tauri_plugin_wifi::Error::NoAdapter);
             }
-            // Some drivers only report AP support when starting a hotspot.
+
             let host = caps.hotspot != Some(false);
             if !host && !caps.connect {
                 return Err(tauri_plugin_wifi::Error::Unsupported);
@@ -62,43 +62,45 @@ fn priority(os: &str) -> u8 {
     }
 }
 
-/// Prefer the receiver when both can host at equal priority.
-pub fn receiver_hosts(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Host {
+    Sender,
+    Receiver,
+}
+
+pub(super) fn select_host(
     receiver_os: &str,
     receiver: WifiRoles,
     sender_os: &str,
     sender: WifiRoles,
-) -> Result<bool, String> {
+) -> Result<Host, String> {
     let receiver_rank = priority(receiver_os);
     let sender_rank = priority(sender_os);
     let receiver_can_host = receiver_rank > 0 && receiver.host && sender.join;
     let sender_can_host = sender_rank > 0 && sender.host && receiver.join;
     match (receiver_can_host, sender_can_host) {
-        (true, true) => Ok(receiver_rank >= sender_rank),
-        (true, false) => Ok(true),
-        (false, true) => Ok(false),
+        (true, true) if sender_rank > receiver_rank => Ok(Host::Sender),
+        (true, _) => Ok(Host::Receiver),
+        (false, true) => Ok(Host::Sender),
         (false, false) => Err("No compatible Wi-Fi hotspot host and client available".into()),
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct HotspotCredentials {
     pub ssid: String,
     pub password: String,
     pub port: u16,
 }
 
-/// The TCP server is always the hotspot owner, independent of file direction.
 pub enum Endpoint {
     Host(WifiHotspot, TcpListener),
     Join(HotspotCredentials),
 }
 
 impl Endpoint {
-    pub async fn host(app: &AppHandle) -> Result<(Self, HotspotCredentials), String> {
+    pub async fn host(app: &AppHandle) -> Result<Self, String> {
         let listener = flying::create_listener(0).map_err(|e| format!("TCP listen failed: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let hotspot = app
             .wifi()
             .start_hotspot(HotspotOptions {
@@ -106,12 +108,18 @@ impl Endpoint {
             })
             .await
             .map_err(|e| format!("Failed to start hotspot: {e}"))?;
-        let credentials = HotspotCredentials {
-            ssid: hotspot.ssid().to_owned(),
-            password: hotspot.password().to_owned(),
-            port,
-        };
-        Ok((Self::Host(hotspot, listener), credentials))
+        Ok(Self::Host(hotspot, listener))
+    }
+
+    pub fn credentials(&self) -> Result<HotspotCredentials, String> {
+        match self {
+            Self::Host(hotspot, listener) => Ok(HotspotCredentials {
+                ssid: hotspot.ssid().to_owned(),
+                password: hotspot.password().to_owned(),
+                port: listener.local_addr().map_err(|e| e.to_string())?.port(),
+            }),
+            Self::Join(creds) => Ok(creds.clone()),
+        }
     }
 
     pub async fn transfer<F, Fut>(self, app: &AppHandle, transfer: F) -> Result<(), String>

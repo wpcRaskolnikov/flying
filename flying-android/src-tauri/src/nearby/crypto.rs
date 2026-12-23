@@ -1,6 +1,5 @@
-use crate::hotspot::HotspotCredentials;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use crate::nearby::hotspot::HotspotCredentials;
+
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::{agreement, hkdf, rand as ring_rand};
 
@@ -17,7 +16,7 @@ impl hkdf::KeyType for KeyLen {
     }
 }
 
-pub(crate) fn generate_x25519_keypair() -> Result<(agreement::EphemeralPrivateKey, String), String>
+pub(crate) fn generate_x25519_keypair() -> Result<(agreement::EphemeralPrivateKey, [u8; 32]), String>
 {
     let rng = ring_rand::SystemRandom::new();
     let priv_key = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
@@ -25,21 +24,23 @@ pub(crate) fn generate_x25519_keypair() -> Result<(agreement::EphemeralPrivateKe
     let pub_key = priv_key
         .compute_public_key()
         .map_err(|_| "Failed to compute X25519 public key".to_string())?;
-    Ok((priv_key, BASE64.encode(pub_key.as_ref())))
+    let public = pub_key
+        .as_ref()
+        .try_into()
+        .map_err(|_| "Invalid X25519 public key length")?;
+    Ok((priv_key, public))
 }
 
 pub(crate) fn derive_session_secrets(
     priv_key: agreement::EphemeralPrivateKey,
-    peer_pub_b64: &str,
-    request_id: &str,
+    peer_public: &[u8; 32],
+    request_id: uuid::Uuid,
 ) -> Result<DerivedSecrets, String> {
-    let peer_bytes = BASE64
-        .decode(peer_pub_b64)
-        .map_err(|e| format!("Invalid peer public key base64: {e}"))?;
-    let peer_pub = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_bytes);
+    let peer_pub = agreement::UnparsedPublicKey::new(&agreement::X25519, peer_public);
 
     agreement::agree_ephemeral(priv_key, &peer_pub, |shared_secret| {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, request_id.as_bytes()).extract(shared_secret);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, request_id.to_string().as_bytes())
+            .extract(shared_secret);
 
         let mut otp_bytes = [0u8; 32];
         prk.expand(&[b"flying-nearby-otp-v1"], KeyLen(32))
@@ -65,8 +66,8 @@ pub(crate) fn derive_session_secrets(
 pub(crate) fn encrypt_hotspot_credentials(
     key_bytes: &[u8; 32],
     creds: &HotspotCredentials,
-) -> Result<String, String> {
-    let mut in_out = serde_json::to_vec(creds).map_err(|e| e.to_string())?;
+) -> Result<Vec<u8>, String> {
+    let mut in_out = postcard::to_allocvec(creds).map_err(|e| e.to_string())?;
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key_bytes).unwrap());
 
     let rng = ring_rand::SystemRandom::new();
@@ -84,25 +85,21 @@ pub(crate) fn encrypt_hotspot_credentials(
     let mut combined = Vec::with_capacity(NONCE_LEN + in_out.len());
     combined.extend_from_slice(&nonce_bytes);
     combined.extend_from_slice(&in_out);
-    Ok(BASE64.encode(combined))
+    Ok(combined)
 }
 
 pub(crate) fn decrypt_hotspot_credentials(
     key_bytes: &[u8; 32],
-    encoded: &str,
+    mut encrypted: Vec<u8>,
 ) -> Result<HotspotCredentials, String> {
-    let combined = BASE64
-        .decode(encoded)
-        .map_err(|e| format!("Invalid encrypted hotspot base64: {e}"))?;
-    let (nonce, cipher) = combined
-        .split_first_chunk::<NONCE_LEN>()
+    let (nonce, cipher) = encrypted
+        .split_first_chunk_mut::<NONCE_LEN>()
         .ok_or("Encrypted hotspot payload is too short")?;
 
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key_bytes).unwrap());
-    let mut buf = cipher.to_vec();
     let plaintext = key
-        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::empty(), &mut buf)
+        .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::empty(), cipher)
         .map_err(|_| "Failed to decrypt hotspot credentials".to_string())?;
 
-    serde_json::from_slice(plaintext).map_err(|e| format!("Invalid decrypted hotspot JSON: {e}"))
+    postcard::from_bytes(plaintext).map_err(|e| format!("Invalid hotspot credentials: {e}"))
 }

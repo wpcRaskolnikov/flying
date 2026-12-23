@@ -41,8 +41,9 @@ rs-matter-transport = "0.5.1"
 rs-matter-utils = { version = "0.5.1", features = ["send-sync"] }
 embassy-time = { version = "0.5", features = ["generic-queue-16"] }
 tauri-plugin-wifi = { path = "../plugins/tauri-plugin-wifi" }
-base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+humansize = "2.1.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hostname = "0.4"

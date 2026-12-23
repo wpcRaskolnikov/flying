@@ -62,7 +62,7 @@ function deviceNicknameSetting() {
     const stored = await settingsStore.get<string>(key);
     const store = getDefaultStore();
     if (store.get(base) !== initialName) return;
-    store.set(base, stored?.trim() ?? (await saveNickname(initialName)));
+    store.set(base, stored?.trim() || (await saveNickname(initialName)));
   })().catch((error) => console.error("Failed to initialize Nearby nickname:", error));
 
   return atom(

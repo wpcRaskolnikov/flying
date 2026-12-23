@@ -1,9 +1,9 @@
-use crate::nearby::{
-    EVENT_PEERS_UPDATED, NearbyPeerDto, NearbyState, btp, identity, peers::upsert_tracked_peer,
-    transfer::handle_inbound_signal,
-};
 #[cfg(target_os = "android")]
-use crate::nearby_service::NearbyService;
+use super::service::{self, NearbyService};
+use crate::nearby::{
+    NearbyPeerDto, NearbyState, btp, events::EVENT_PEERS_UPDATED, identity,
+    peers::upsert_tracked_peer, transfer::handle_inbound_signal,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -140,7 +140,7 @@ pub(crate) async fn start_ble_internal(
     drop(slot);
     #[cfg(target_os = "android")]
     if request_perms {
-        crate::nearby_service::request_notifications(app).await;
+        service::request_notifications(app).await;
     }
     Ok(())
 }
@@ -190,9 +190,15 @@ async fn start_ble(
         let serve = async {
             tokio::select! {
                 _ = stopped => (),
-                _ = btp::serve(&mut server, |channel| {
-                    tauri::async_runtime::spawn(handle_inbound_signal(app.clone(), state.clone(), channel));
-                }) => (),
+                _ = async {
+                    loop {
+                        match btp::Session::accept(&mut server).await {
+                            Ok(Some(session)) => handle_inbound_signal(&app, &state, session).await,
+                            Ok(None) => break,
+                            Err(error) => warn!("Nearby BTP handshake failed: {error}"),
+                        }
+                    }
+                } => (),
             }
             let _ = stop_scan.send(());
             state.running.send_replace(false);
