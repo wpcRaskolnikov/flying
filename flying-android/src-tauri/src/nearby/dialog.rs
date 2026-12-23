@@ -1,4 +1,4 @@
-use super::protocol::IncomingTransferRequest;
+use super::protocol::TransferRequest;
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::oneshot;
@@ -7,10 +7,7 @@ const TITLE: &str = "Incoming Nearby Transfer";
 const ACCEPT: &str = "Accept";
 const DECLINE: &str = "Decline";
 
-pub(super) async fn confirm_incoming_transfer(
-    app: &AppHandle,
-    request: &IncomingTransferRequest,
-) -> bool {
+pub(super) async fn confirm_incoming_transfer(app: &AppHandle, request: &TransferRequest) -> bool {
     let message = request.message();
 
     #[cfg(target_os = "android")]

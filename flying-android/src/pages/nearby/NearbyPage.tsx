@@ -20,7 +20,7 @@ function NearbyPage({ active }: { active: boolean }) {
     const dpr = window.devicePixelRatio || 1;
     const x = position.x / dpr;
     const y = position.y / dpr;
-    for (const [deviceId, card] of Object.entries(cardRefs.current)) {
+    for (const [bleAddress, card] of Object.entries(cardRefs.current)) {
       if (!card) continue;
       const rect = card.getBoundingClientRect();
       if (
@@ -29,28 +29,28 @@ function NearbyPage({ active }: { active: boolean }) {
         y >= rect.top &&
         y <= rect.bottom
       ) {
-        return deviceId;
+        return bleAddress;
       }
     }
     return null;
   }
 
-  const { isDragging, targetId: hoveredDeviceId } = useFileDrop(active, setSelection, {
+  const { isDragging, targetId: hoveredAddress } = useFileDrop(active, setSelection, {
     getTarget: getDropTarget,
-    onTargetDrop: (deviceId, file) => sendToPeer(deviceId, file.pathOrUri),
+    onTargetDrop: (bleAddress, file) => sendToPeer(bleAddress, file.pathOrUri),
   });
 
   const { pending: busy, run: pickOrSend } = useAsyncAction(
-    async (kind: "file" | "folder", deviceId?: string) => {
+    async (kind: "file" | "folder", bleAddress?: string) => {
       try {
         const item =
-          (deviceId === undefined ? null : selection) ??
+          (bleAddress === undefined ? null : selection) ??
           (await (kind === "file" ? pickFile() : pickFolder()));
         if (!item) return;
 
         setSelection(item);
-        if (deviceId !== undefined) {
-          await sendToPeer(deviceId, item.pathOrUri);
+        if (bleAddress !== undefined) {
+          await sendToPeer(bleAddress, item.pathOrUri);
         }
       } catch (error) {
         showSnackbar(`Nearby: ${error}`, "error");
@@ -71,7 +71,7 @@ function NearbyPage({ active }: { active: boolean }) {
       <FileField
         selection={selection}
         disabled={busy}
-        dropActive={isDragging && hoveredDeviceId === null}
+        dropActive={isDragging && hoveredAddress === null}
         onSelectFile={() => pickOrSend("file")}
         onSelectFolder={() => pickOrSend("folder")}
         onClear={() => setSelection(null)}
@@ -90,15 +90,15 @@ function NearbyPage({ active }: { active: boolean }) {
         ) : (
           peers.map((peer) => (
             <DeviceCard
-              key={peer.deviceId}
+              key={peer.bleAddress}
               ref={(el) => {
-                cardRefs.current[peer.deviceId] = el;
+                cardRefs.current[peer.bleAddress] = el;
               }}
               peer={peer}
-              transfer={transfers[peer.deviceId]}
+              transfer={transfers[peer.bleAddress]}
               busy={busy}
-              isDropTarget={hoveredDeviceId === peer.deviceId}
-              onSend={() => pickOrSend("file", peer.deviceId)}
+              isDropTarget={hoveredAddress === peer.bleAddress}
+              onSend={() => pickOrSend("file", peer.bleAddress)}
             />
           ))
         )}

@@ -1,3 +1,4 @@
+mod ble;
 mod btp;
 mod coordinator;
 mod crypto;
@@ -5,7 +6,7 @@ mod dialog;
 mod discovery;
 mod events;
 mod hotspot;
-mod identity;
+mod negotiation;
 mod peers;
 mod protocol;
 #[cfg(target_os = "android")]
@@ -13,8 +14,8 @@ mod service;
 mod state;
 mod transfer;
 
+pub use ble::NearbyPeer;
 pub(crate) use discovery::ScanVisibility;
-pub use identity::NearbyPeerDto;
 #[cfg(target_os = "android")]
 pub(super) use service::init as init_service;
 pub use state::{NearbyServiceState, NearbyState};
@@ -42,7 +43,7 @@ pub fn setup(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        state.discovery.watch_recovery(&app).await;
+        state.discovery.watch_recovery(&app, &state.ble).await;
     });
 }
 
@@ -120,8 +121,8 @@ pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> 
 pub async fn nearby_send_to_peer(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
-    device_id: String,
+    ble_address: String,
     file_uri: String,
 ) -> Result<String, String> {
-    transfer::send_to_peer(app, state.inner(), device_id, file_uri).await
+    negotiation::send_to_peer(app, &state, ble_address, file_uri).await
 }

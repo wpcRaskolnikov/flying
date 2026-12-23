@@ -8,7 +8,7 @@ import { nearbyEnabledAtom } from "../../store";
 import type { NearbyPeer, NearbyServiceState, NearbyTransfer, ServiceStatus } from "./types";
 
 interface SendStatusEvent extends NearbyTransfer {
-  deviceId: string;
+  bleAddress: string;
 }
 
 export function useNearby() {
@@ -54,9 +54,9 @@ export function useNearby() {
   });
 
   const sendToPeer = useCallback(
-    async (deviceId: string, fileUri: string) => {
+    async (bleAddress: string, fileUri: string) => {
       try {
-        await invoke<string>("nearby_send_to_peer", { deviceId, fileUri });
+        await invoke<string>("nearby_send_to_peer", { bleAddress, fileUri });
       } catch (error) {
         showSnackbar(`Nearby send failed: ${error}`, "error");
       }
@@ -81,8 +81,8 @@ export function useNearby() {
     subscribe("nearby-stopped", refreshState);
     subscribe("nearby-availability-changed", refreshState);
     subscribe<NearbyPeer[]>("nearby-peers-updated", setPeers);
-    subscribe<SendStatusEvent>("nearby-send-status", ({ deviceId, ...transfer }) => {
-      setTransfers((prev) => ({ ...prev, [deviceId]: transfer }));
+    subscribe<SendStatusEvent>("nearby-send-status", ({ bleAddress, ...transfer }) => {
+      setTransfers((prev) => ({ ...prev, [bleAddress]: transfer }));
       if (transfer.status === "completed") {
         showSnackbar("Nearby transfer complete", "success");
       } else if (transfer.status === "rejected") {

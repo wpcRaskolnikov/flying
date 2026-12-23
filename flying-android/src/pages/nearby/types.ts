@@ -1,8 +1,7 @@
 export interface NearbyPeer {
-  deviceId: string;
-  name: string;
-  nickname?: string;
-  kind: "mobile" | "unknown";
+  name?: string;
+  os: "android" | "linux" | "windows";
+
   bleAddress: string;
   rssi: number;
 }

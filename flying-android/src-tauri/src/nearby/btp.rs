@@ -1,5 +1,5 @@
 use super::{
-    identity,
+    ble,
     protocol::{SignalMessage, decode_signal, encode_signal},
 };
 use rs_matter_transport::network::{BtAddr, MAX_RX_PACKET_SIZE, btp::Btp};
@@ -80,7 +80,7 @@ impl Session<'static> {
     pub(super) async fn connect(app: &AppHandle, address: &str) -> Result<Self, String> {
         let link = timeout(
             GATT_CONNECT_TIMEOUT,
-            app.ble().connect(address, identity::profile()),
+            app.ble().connect(address, ble::profile()),
         )
         .await
         .map_err(|_| "BLE connection timed out".to_string())?

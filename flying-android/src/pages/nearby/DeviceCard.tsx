@@ -1,11 +1,15 @@
 import type { Ref } from "react";
 import { Box, Card, CardActionArea, Chip, LinearProgress, Stack, Typography } from "@mui/material";
-import { DevicesOther as DeviceIcon, Smartphone as MobileIcon } from "@mui/icons-material";
+import ComputerIcon from "@mui/icons-material/Computer";
+import LaptopWindowsIcon from "@mui/icons-material/LaptopWindows";
+import SmartphoneIcon from "@mui/icons-material/Smartphone";
 import type { NearbyPeer, NearbyTransfer } from "./types";
 
-const deviceIcons: Record<NearbyPeer["kind"], typeof DeviceIcon> = {
-  mobile: MobileIcon,
-  unknown: DeviceIcon,
+
+const deviceIcons = {
+  android: SmartphoneIcon,
+  linux: ComputerIcon,
+  windows: LaptopWindowsIcon,
 };
 
 function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
@@ -57,13 +61,8 @@ export default function DeviceCard({
   isDropTarget,
   onSend,
 }: DeviceCardProps) {
-  const Icon = deviceIcons[peer.kind] ?? DeviceIcon;
-  const displayName =
-    peer.nickname && peer.nickname !== peer.name
-      ? peer.name === `Flying-${peer.deviceId.slice(0, 4)}`
-        ? peer.nickname
-        : `${peer.nickname} - ${peer.name}`
-      : peer.name;
+  const Icon = deviceIcons[peer.os];
+  const displayName = peer.name ?? peer.bleAddress;
   const transferActive =
     transfer?.status === "waiting" ||
     transfer?.status === "connecting" ||

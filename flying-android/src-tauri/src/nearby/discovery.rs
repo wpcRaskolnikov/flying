@@ -1,11 +1,11 @@
 #[cfg(target_os = "android")]
 use super::service::NearbyService;
 use super::{
-    NearbyState, btp,
+    NearbyState, ble, btp,
+    coordinator::BleCoordinator,
     events::{EVENT_AVAILABILITY_CHANGED, EVENT_STOPPED},
-    identity,
+    negotiation::Negotiation,
     state::{ConfigChange, NearbyConfig},
-    transfer::handle_inbound_signal,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,7 @@ const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 pub(super) struct DiscoveryManager {
-    current: Mutex<Option<Discovery>>,
+    current: Mutex<Option<DiscoveryLease>>,
     config: watch::Sender<NearbyConfig>,
     running: watch::Sender<bool>,
 }
@@ -82,7 +82,7 @@ impl DiscoveryManager {
         match change {
             ConfigChange::SetEnabled(false) => {
                 let result = match current.take() {
-                    Some(discovery) => discovery.stop().await,
+                    Some(lease) => lease.stop().await,
                     None => Ok(()),
                 };
                 let _ = app.emit(EVENT_STOPPED, ());
@@ -95,14 +95,14 @@ impl DiscoveryManager {
                         return Ok(ConfigChange::Unchanged);
                     }
                 }
-                if let Some(discovery) = current.take() {
-                    let _ = discovery.stop().await;
+                if let Some(lease) = current.take() {
+                    let _ = lease.stop().await;
                 }
                 *current = Some(self.start(app).await?);
             }
             ConfigChange::Rename if self.is_running() => {
-                if let Some(discovery) = current.take() {
-                    discovery.stop().await?;
+                if let Some(lease) = current.take() {
+                    lease.stop().await?;
                 }
                 if ready {
                     *current = Some(self.start(app).await?);
@@ -130,7 +130,7 @@ impl DiscoveryManager {
         Ok(true)
     }
 
-    async fn start(&self, app: &AppHandle) -> Result<Discovery, String> {
+    async fn start(&self, app: &AppHandle) -> Result<DiscoveryLease, String> {
         let config = self.config();
         let server = Self::start_peripheral(app, &config.device_name).await?;
         self.running.send_replace(true);
@@ -138,7 +138,11 @@ impl DiscoveryManager {
         app.state::<NearbyService>().set_listening(true);
         let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
         info!("Nearby BLE advertising and BTP signaling started");
-        Ok(Discovery::spawn(app.clone(), server))
+        let discovery = Discovery {
+            app: app.clone(),
+            server,
+        };
+        Ok(discovery.spawn())
     }
 
     async fn start_peripheral(app: &AppHandle, device_name: &str) -> Result<BlePeripheral, String> {
@@ -153,41 +157,40 @@ impl DiscoveryManager {
         if !caps.enabled {
             return Err("Bluetooth is turned off".into());
         }
-        ble.start_peripheral(identity::advertising(device_name))
+        ble.start_peripheral(ble::peripheral_options(device_name))
             .await
             .map_err(|e| e.to_string())
     }
 
-    pub(super) async fn watch_recovery(&self, app: &AppHandle) {
+    pub(super) async fn watch_recovery(&self, app: &AppHandle, coordinator: &BleCoordinator) {
         let mut running = self.subscribe();
         let mut config = self.config.subscribe();
         while running.wait_for(|running| !*running).await.is_ok() {
             if config.wait_for(NearbyConfig::ready).await.is_err() {
                 return;
             }
-            if let Err(error) = self.recover(app).await {
+            if let Err(error) = self.recover(app, coordinator).await {
                 warn!("Nearby BLE unavailable: {error}");
             }
             tokio::time::sleep(RECOVERY_DELAY).await;
         }
     }
 
-    async fn recover(&self, app: &AppHandle) -> Result<(), String> {
+    async fn recover(&self, app: &AppHandle, coordinator: &BleCoordinator) -> Result<(), String> {
         let Ok(mut current) = self.current.try_lock() else {
             return Ok(());
         };
         if self.is_running() || !self.config.borrow().ready() {
             return Ok(());
         }
-        let state = app.state::<Arc<NearbyState>>();
         let ble = app.ble();
         if matches!(ble.check_permissions().await, Ok(PermissionState::Granted))
             && ble.capabilities().await.is_ok_and(|caps| caps.enabled)
-            && let Some(_recovery) = state.ble.try_acquire_recovery()
+            && let Some(_recovery) = coordinator.try_acquire_recovery()
         {
             // A disconnected peripheral may still be finishing native cleanup.
-            if let Some(discovery) = current.take() {
-                let _ = discovery.stop().await;
+            if let Some(lease) = current.take() {
+                let _ = lease.stop().await;
             }
             *current = Some(self.start(app).await?);
         }
@@ -195,33 +198,38 @@ impl DiscoveryManager {
     }
 }
 
-struct Discovery {
+#[must_use = "Dropping the lease signals discovery to stop"]
+struct DiscoveryLease {
     stop_tx: oneshot::Sender<()>,
     task: tauri::async_runtime::JoinHandle<Result<(), String>>,
 }
 
-impl Discovery {
-    fn spawn(app: AppHandle, server: BlePeripheral) -> Self {
-        let (stop_tx, stopped) = oneshot::channel();
-        let task = tauri::async_runtime::spawn(Self::run(app, server, stopped));
-        Self { stop_tx, task }
-    }
-
+impl DiscoveryLease {
     async fn stop(self) -> Result<(), String> {
         let _ = self.stop_tx.send(());
         self.task.await.map_err(|e| e.to_string())?
     }
+}
 
-    async fn run(
-        app: AppHandle,
-        mut server: BlePeripheral,
-        stopped: oneshot::Receiver<()>,
-    ) -> Result<(), String> {
+struct Discovery {
+    app: AppHandle,
+    server: BlePeripheral,
+}
+
+impl Discovery {
+    fn spawn(self) -> DiscoveryLease {
+        let (stop_tx, stopped) = oneshot::channel();
+        let task = tauri::async_runtime::spawn(self.run(stopped));
+        DiscoveryLease { stop_tx, task }
+    }
+
+    async fn run(self, stopped: oneshot::Receiver<()>) -> Result<(), String> {
+        let Self { app, mut server } = self;
         let state = app.state::<Arc<NearbyState>>();
-        let (scan, shutdown) = tokio::join!(Self::scan(&app), async {
+        let (scan, shutdown) = tokio::join!(scan(&app, &state), async {
             tokio::select! {
                 _ = stopped => (),
-                _ = Self::serve(&app, &mut server) => (),
+                _ = serve(&app, &state, &mut server) => (),
                 _ = state.peers.sweep_expired(&app) => (),
             }
             state.discovery.running.send_replace(false);
@@ -234,78 +242,89 @@ impl Discovery {
         let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
         scan.and(shutdown)
     }
+}
 
-    async fn serve(app: &AppHandle, server: &mut BlePeripheral) {
-        let state = app.state::<Arc<NearbyState>>();
-        loop {
-            match btp::Session::accept(server).await {
-                Ok(Some(session)) => handle_inbound_signal(app, &state, session).await,
-                Ok(None) => break,
-                Err(error) => warn!("Nearby BTP handshake failed: {error}"),
-            }
-        }
-    }
-
-    async fn scan(app: &AppHandle) -> Result<(), String> {
-        enum ScanExit {
-            Stopped,
-            Paused,
-            Ended,
-        }
-
-        let state = app.state::<Arc<NearbyState>>();
-        let mut running = state.discovery.subscribe();
-        if !*running.borrow() {
-            return Ok(());
-        }
-        let mut visible = app.state::<ScanVisibility>().0.subscribe();
-        loop {
-            let (active, transfer_started) = tokio::select! {
-                biased;
-                _ = running.changed() => return Ok(()),
-                ready = async {
-                    let _ = visible.wait_for(|visible| *visible).await;
-                    state.ble.acquire_scan().await
-                } => ready,
-            };
-            // The window may have been hidden while waiting for a transfer to finish.
-            if !*visible.borrow() {
+async fn serve(app: &AppHandle, state: &NearbyState, server: &mut BlePeripheral) {
+    loop {
+        let mut session = match btp::Session::accept(server).await {
+            Ok(Some(session)) => session,
+            Ok(None) => break,
+            Err(error) => {
+                warn!("Nearby BTP handshake failed: {error}");
                 continue;
             }
-            match app.ble().start_scan(&[identity::SERVICE]).await {
-                Ok(mut scan) => {
-                    let exit = tokio::select! {
-                        biased;
-                        _ = running.changed() => ScanExit::Stopped,
-                        _ = transfer_started => ScanExit::Paused,
-                        _ = visible.wait_for(|visible| !*visible) => ScanExit::Paused,
-                        _ = async {
-                            while let Some(report) = scan.recv().await {
-                                state.peers.track(app, identity::peer(report));
-                            }
-                        } => ScanExit::Ended,
-                    };
-                    match (exit, scan.stop().await) {
-                        (ScanExit::Stopped, result) => return result.map_err(|e| e.to_string()),
-                        (ScanExit::Paused, Ok(())) => continue,
-                        (ScanExit::Paused, Err(e)) => {
-                            warn!("Could not stop Nearby BLE scan: {e}");
-                            continue;
-                        }
-                        (ScanExit::Ended, Ok(())) => warn!("Nearby BLE scan ended unexpectedly"),
-                        (ScanExit::Ended, Err(e)) => warn!("Nearby BLE scan failed: {e}"),
-                    }
-                }
-                Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
+        };
+        let result = Negotiation::receive(app, state, &mut session).await;
+        let _ = session.close().await;
+        match result {
+            Ok(Some(transfer)) => {
+                // BLE discovery may stop while the independent Wi-Fi transfer is running.
+                tauri::async_runtime::spawn(transfer.run());
             }
+            Ok(None) => (),
+            Err(error) => warn!("Nearby BTP session ended: {error}"),
+        }
+    }
+}
 
-            drop(active);
-            // A scan error must not shut down advertising or trigger a tight restart loop.
-            tokio::select! {
-                biased;
-                _ = running.changed() => return Ok(()),
-                _ = tokio::time::sleep(SCAN_RETRY_DELAY) => (),
+async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
+    enum ScanExit {
+        Stopped,
+        Paused,
+        Ended,
+    }
+
+    let mut running = state.discovery.subscribe();
+    if !*running.borrow() {
+        return Ok(());
+    }
+    let mut visible = app.state::<ScanVisibility>().0.subscribe();
+    loop {
+        let (active, transfer_started) = tokio::select! {
+            biased;
+            _ = running.changed() => return Ok(()),
+            ready = async {
+                let _ = visible.wait_for(|visible| *visible).await;
+                state.ble.acquire_scan().await
+            } => ready,
+        };
+        // The window may have been hidden while waiting for a transfer to finish.
+        if !*visible.borrow() {
+            continue;
+        }
+        match app.ble().start_scan(&[ble::SERVICE]).await {
+            Ok(mut scan) => {
+                let exit = tokio::select! {
+                    biased;
+                    _ = running.changed() => ScanExit::Stopped,
+                    _ = transfer_started => ScanExit::Paused,
+                    _ = visible.wait_for(|visible| !*visible) => ScanExit::Paused,
+                    _ = async {
+                        while let Some(report) = scan.recv().await {
+                            state.peers.track(app, report.into());
+                        }
+                    } => ScanExit::Ended,
+                };
+                match (exit, scan.stop().await) {
+                    (ScanExit::Stopped, result) => return result.map_err(|e| e.to_string()),
+                    (ScanExit::Paused, Ok(())) => continue,
+                    (ScanExit::Paused, Err(e)) => {
+                        warn!("Could not stop Nearby BLE scan: {e}");
+                        continue;
+                    }
+                    (ScanExit::Ended, Ok(())) => warn!("Nearby BLE scan ended unexpectedly"),
+                    (ScanExit::Ended, Err(e)) => warn!("Nearby BLE scan failed: {e}"),
+                }
             }
+            Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
+        }
+
+        drop(active);
+        // A scan error must not shut down advertising or trigger a tight restart loop.
+        tokio::select! {
+            biased;
+            _ = running.changed() => return Ok(()),
+            _ = tokio::time::sleep(SCAN_RETRY_DELAY) => (),
         }
     }
 }
