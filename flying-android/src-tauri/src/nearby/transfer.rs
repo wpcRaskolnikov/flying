@@ -4,16 +4,23 @@ mod hotspot;
 mod negotiation;
 mod protocol;
 
+pub(super) use hotspot::HotspotCredentials;
 pub(super) use negotiation::{Negotiation, send_to_peer};
 pub(super) use protocol::TransferRequest;
 
-use super::events::TransferReporter;
+use super::{NearbyState, ble::BtpSession, coordinator::BleCoordinator, events::TransferReporter};
 #[cfg(target_os = "android")]
-use super::service::NearbyService;
+use super::{overlay_granted, service::NearbyService};
+use crypto::{
+    DerivedSecrets, decrypt_hotspot_credentials, derive_session_secrets,
+    encrypt_hotspot_credentials, generate_x25519_keypair,
+};
+use dialog::confirm_incoming_transfer;
 use flying::metadata::Metadata;
 #[cfg(target_os = "android")]
 use flying::metadata::Type;
-use hotspot::Endpoint;
+use hotspot::{Endpoint, HOST_TIMEOUT, Host, PREPARE_TIMEOUT, WifiRoles, select_host};
+use protocol::SignalMessage;
 use std::path::PathBuf;
 use tauri::AppHandle;
 #[cfg(target_os = "android")]
@@ -38,7 +45,7 @@ pub(super) struct Transfer {
     reporter: TransferReporter,
     link: WifiLink,
     direction: Direction,
-    // Keep the negotiation permit until the Wi-Fi endpoint finishes cleanup.
+    // Keep the negotiation permit until the Wi-Fi session finishes cleanup.
     _permit: OwnedMutexGuard<()>,
 }
 
@@ -65,12 +72,15 @@ impl Transfer {
             Endpoint::Host(..) => "Waiting for peer to join hotspot…",
             Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
         });
-        let result = endpoint
-            .transfer(&self.app, |stream| {
-                self.direction
-                    .transfer_file(&self.app, stream, &password, &self.reporter)
-            })
-            .await;
+        let (session, stream) = match endpoint.connect(&self.app).await {
+            Ok(connected) => connected,
+            Err(error) => return self.reporter.failed(&error),
+        };
+        let operation = self
+            .direction
+            .transfer_file(&self.app, stream, &password, &self.reporter);
+        let result = session.while_connected(operation).await;
+        session.close().await;
         match result {
             Ok(()) => {
                 let message = match &self.direction {

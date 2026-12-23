@@ -1,13 +1,14 @@
 use super::{
     NearbyPeer,
-    ble::{self, DiscoveryManager, PeerRegistry},
+    ble::{self, PeerRegistry},
     coordinator::BleCoordinator,
+    discovery::DiscoveryManager,
     events::EVENT_STATE_CHANGED,
 };
 #[cfg(target_os = "android")]
 use super::{overlay_granted, service};
 use serde::{Deserialize, Serialize};
-
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_ble::{BleExt, PermissionState};
 use tauri_plugin_store::StoreExt;
@@ -103,7 +104,7 @@ impl NearbyConfig {
 pub struct NearbyState {
     pub(super) ble: BleCoordinator,
     pub(super) discovery: DiscoveryManager,
-    pub(super) peers: PeerRegistry,
+    pub(super) peers: Arc<Mutex<PeerRegistry>>,
 }
 
 impl NearbyState {
@@ -111,7 +112,7 @@ impl NearbyState {
         Self {
             ble: BleCoordinator::default(),
             discovery: DiscoveryManager::new(NearbyConfig::load(app)),
-            peers: PeerRegistry::default(),
+            peers: Arc::default(),
         }
     }
 
@@ -146,7 +147,7 @@ impl NearbyState {
             background_status,
             #[cfg(not(target_os = "android"))]
             overlay_granted: true,
-            peers: self.peers.snapshot(),
+            peers: self.peers.lock().unwrap().snapshot(),
         }
     }
 

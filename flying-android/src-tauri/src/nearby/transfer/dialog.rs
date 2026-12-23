@@ -1,4 +1,4 @@
-use super::protocol::TransferRequest;
+use super::TransferRequest;
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::oneshot;
@@ -46,7 +46,7 @@ pub(super) async fn confirm_incoming_transfer(app: &AppHandle, request: &Transfe
 async fn confirm_overlay(app: &AppHandle, message: &str) -> Option<bool> {
     use tauri_plugin_android_overlay::AndroidOverlayExt;
 
-    if !crate::nearby::overlay_granted(app).await {
+    if !super::overlay_granted(app).await {
         return None;
     }
     match app

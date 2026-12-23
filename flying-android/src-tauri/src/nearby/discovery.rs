@@ -1,8 +1,8 @@
-use super::{BtpSession, PeerRegistry, SERVICE, peripheral_options};
 #[cfg(target_os = "android")]
-use crate::nearby::service::NearbyService;
-use crate::nearby::{
+use super::service::NearbyService;
+use super::{
     NearbyState,
+    ble::{Advertiser, PeerRegistry, Scanner},
     coordinator::BleCoordinator,
     events::{EVENT_AVAILABILITY_CHANGED, EVENT_PEERS_UPDATED, EVENT_STOPPED},
     state::{ConfigChange, NearbyConfig},
@@ -11,16 +11,14 @@ use crate::nearby::{
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_ble::{BleExt, BlePeripheral, PermissionState};
 use tokio::sync::{Mutex, oneshot, watch};
-use tokio::time::{Instant, interval_at};
+
 use tracing::{info, warn};
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
-const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
-pub struct DiscoveryManager {
+pub(super) struct DiscoveryManager {
     current: Mutex<Option<DiscoveryLease>>,
     config: watch::Sender<NearbyConfig>,
     running: watch::Sender<bool>,
@@ -93,10 +91,9 @@ impl DiscoveryManager {
             }
             ConfigChange::SetEnabled(true) if ready && !self.is_running() => {
                 #[cfg(target_os = "android")]
-                {
-                    if !Self::request_permissions(app).await? {
-                        return Ok(ConfigChange::Unchanged);
-                    }
+                if !Advertiser::request_permissions(app).await? {
+                    // Cancelling the dialog leaves Nearby enabled for silent recovery.
+                    return Ok(ConfigChange::Unchanged);
                 }
                 if let Some(lease) = current.take() {
                     let _ = lease.stop().await;
@@ -116,26 +113,9 @@ impl DiscoveryManager {
         Ok(change)
     }
 
-    #[cfg(target_os = "android")]
-    async fn request_permissions(app: &AppHandle) -> Result<bool, String> {
-        let ble = app.ble();
-        if ble.request_permissions().await.map_err(|e| e.to_string())? != PermissionState::Granted {
-            return Err("Bluetooth permissions not granted".into());
-        }
-        let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
-        if !caps.has_adapter {
-            return Err("No Bluetooth adapter detected".into());
-        }
-        if !caps.enabled {
-            // Cancelling the system dialog leaves Nearby enabled for silent recovery.
-            return ble.request_enable().await.map_err(|e| e.to_string());
-        }
-        Ok(true)
-    }
-
     async fn start(&self, app: &AppHandle) -> Result<DiscoveryLease, String> {
         let config = self.config();
-        let server = Self::start_peripheral(app, &config.device_name).await?;
+        let advertiser = Advertiser::start(app, &config.device_name).await?;
         self.running.send_replace(true);
         #[cfg(target_os = "android")]
         app.state::<NearbyService>().set_listening(true);
@@ -143,26 +123,9 @@ impl DiscoveryManager {
         info!("Nearby BLE advertising and BTP signaling started");
         let discovery = Discovery {
             app: app.clone(),
-            server,
+            advertiser,
         };
         Ok(discovery.spawn())
-    }
-
-    async fn start_peripheral(app: &AppHandle, device_name: &str) -> Result<BlePeripheral, String> {
-        let ble = app.ble();
-        if ble.check_permissions().await.map_err(|e| e.to_string())? != PermissionState::Granted {
-            return Err("Bluetooth permissions not granted".into());
-        }
-        let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
-        if !caps.has_adapter {
-            return Err("No Bluetooth adapter detected".into());
-        }
-        if !caps.enabled {
-            return Err("Bluetooth is turned off".into());
-        }
-        ble.start_peripheral(peripheral_options(device_name))
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn watch_recovery(&self, app: &AppHandle, coordinator: &BleCoordinator) {
@@ -186,9 +149,7 @@ impl DiscoveryManager {
         if self.is_running() || !self.config.borrow().ready() {
             return Ok(());
         }
-        let ble = app.ble();
-        if matches!(ble.check_permissions().await, Ok(PermissionState::Granted))
-            && ble.capabilities().await.is_ok_and(|caps| caps.enabled)
+        if Advertiser::check_available(app).await.is_ok()
             && let Some(_recovery) = coordinator.try_acquire_recovery()
         {
             // A disconnected peripheral may still be finishing native cleanup.
@@ -216,7 +177,7 @@ impl DiscoveryLease {
 
 struct Discovery {
     app: AppHandle,
-    server: BlePeripheral,
+    advertiser: Advertiser,
 }
 
 impl Discovery {
@@ -227,34 +188,37 @@ impl Discovery {
     }
 
     async fn run(self, stopped: oneshot::Receiver<()>) -> Result<(), String> {
-        let Self { app, mut server } = self;
+        let Self {
+            app,
+            mut advertiser,
+        } = self;
         let state = app.state::<Arc<NearbyState>>();
         let (scan, shutdown) = tokio::join!(scan(&app, &state), async {
             tokio::select! {
                 _ = stopped => (),
-                _ = serve(&app, &state, &mut server) => (),
-
+                _ = serve(&app, &state, &mut advertiser) => (),
             }
             state.discovery.running.send_replace(false);
             #[cfg(target_os = "android")]
             app.state::<NearbyService>().set_listening(false);
-            server.stop().await.map_err(|e| e.to_string())
+            advertiser.stop().await
         });
 
-        state.peers.clear();
+        state.peers.lock().unwrap().clear();
         emit_peers(&app, &state.peers);
         let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
         scan.and(shutdown)
     }
 }
 
-fn emit_peers(app: &AppHandle, peers: &PeerRegistry) {
-    let _ = app.emit(EVENT_PEERS_UPDATED, peers.snapshot());
+fn emit_peers(app: &AppHandle, peers: &std::sync::Mutex<PeerRegistry>) {
+    let snapshot = peers.lock().unwrap().snapshot();
+    let _ = app.emit(EVENT_PEERS_UPDATED, snapshot);
 }
 
-async fn serve(app: &AppHandle, state: &NearbyState, server: &mut BlePeripheral) {
+async fn serve(app: &AppHandle, state: &NearbyState, advertiser: &mut Advertiser) {
     loop {
-        let mut session = match BtpSession::accept(server).await {
+        let mut session = match advertiser.accept().await {
             Ok(Some(session)) => session,
             Ok(None) => break,
             Err(error) => {
@@ -262,7 +226,8 @@ async fn serve(app: &AppHandle, state: &NearbyState, server: &mut BlePeripheral)
                 continue;
             }
         };
-        let result = Negotiation::receive(app, state, &mut session).await;
+        let result =
+            Negotiation::receive(app, &state.ble, state.discovery.subscribe(), &mut session).await;
         let _ = session.close().await;
         match result {
             Ok(Some(transfer)) => {
@@ -276,20 +241,12 @@ async fn serve(app: &AppHandle, state: &NearbyState, server: &mut BlePeripheral)
 }
 
 async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
-    enum ScanExit {
-        Stopped,
-        Paused,
-        Ended,
-    }
-
     let mut running = state.discovery.subscribe();
     if !*running.borrow() {
         return Ok(());
     }
     let mut visible = app.state::<ScanVisibility>().0.subscribe();
-    // Only time spent actively scanning counts towards a peer's TTL.
-    let mut scanned = Duration::ZERO;
-    let mut next_sweep = PEER_SWEEP_INTERVAL;
+
     loop {
         let (active, transfer_started) = tokio::select! {
             biased;
@@ -303,48 +260,38 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
         if !*visible.borrow() {
             continue;
         }
-        match app.ble().start_scan(&[SERVICE]).await {
-            Ok(mut scan) => {
-                let started = Instant::now();
-                let mut sweep = interval_at(
-                    started + next_sweep.saturating_sub(scanned),
-                    PEER_SWEEP_INTERVAL,
-                );
+        match Scanner::start(app, Arc::clone(&state.peers)).await {
+            Ok(mut scanner) => {
                 tokio::pin!(transfer_started);
-                let exit = loop {
+                let retry = loop {
                     tokio::select! {
                         biased;
-                        _ = running.changed() => break ScanExit::Stopped,
-                        _ = &mut transfer_started => break ScanExit::Paused,
-                        _ = visible.wait_for(|visible| !*visible) => break ScanExit::Paused,
-                        _ = sweep.tick() => {
-                            next_sweep += PEER_SWEEP_INTERVAL;
-                            if state.peers.expire(scanned + started.elapsed()) {
-                                emit_peers(app, &state.peers);
+                        _ = running.changed() => break false,
+                        _ = &mut transfer_started => break false,
+                        _ = visible.wait_for(|visible| !*visible) => break false,
+                        update = scanner.update_peers() => match update {
+                            Ok(()) => emit_peers(app, &state.peers),
+                            Err(error) => {
+                                warn!("{error}");
+                                break true;
                             }
-                        }
-                        report = scan.recv() => {
-                            let Some(report) = report else { break ScanExit::Ended };
-                            state.peers.track(report.into(), scanned + started.elapsed());
-                            emit_peers(app, &state.peers);
                         }
                     }
                 };
-                scanned += started.elapsed();
-                match (exit, scan.stop().await) {
-                    (ScanExit::Stopped, result) => return result.map_err(|e| e.to_string()),
-                    (ScanExit::Paused, Ok(())) => continue,
-                    (ScanExit::Paused, Err(e)) => {
-                        warn!("Could not stop Nearby BLE scan: {e}");
-                        continue;
-                    }
-                    (ScanExit::Ended, Ok(())) => warn!("Nearby BLE scan ended unexpectedly"),
-                    (ScanExit::Ended, Err(e)) => warn!("Nearby BLE scan failed: {e}"),
+                // Keep the scan permit until native cleanup has completed.
+                let result = scanner.stop().await;
+                if !*running.borrow() {
+                    return result;
+                }
+                if let Err(error) = result {
+                    warn!("Could not stop Nearby BLE scan: {error}");
+                }
+                if !retry {
+                    continue;
                 }
             }
-            Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
+            Err(error) => warn!("{error}"),
         }
-
         drop(active);
         // A scan error must not shut down advertising or trigger a tight restart loop.
         tokio::select! {

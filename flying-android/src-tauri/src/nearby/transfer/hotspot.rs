@@ -122,27 +122,24 @@ impl Endpoint {
         }
     }
 
-    pub async fn transfer<F, Fut>(self, app: &AppHandle, transfer: F) -> Result<(), String>
-    where
-        F: FnOnce(TcpStream) -> Fut,
-        Fut: Future<Output = Result<(), String>>,
-    {
-        let (result, cleanup) = match self {
+    pub async fn connect(self, app: &AppHandle) -> Result<(WifiSession, TcpStream), String> {
+        let (session, stream) = match self {
             Self::Host(hotspot, listener) => {
-                // The peer needs time for system approval, DHCP and TCP retries.
                 let budget =
                     JOIN_TIMEOUT + GATEWAY_TIMEOUT + CONNECT_TIMEOUT + Duration::from_secs(10);
-                let result = while_connected(hotspot.wait_for_end(), async move {
-                    let (stream, _) = timeout(budget, listener.accept())
-                        .await
-                        .map_err(|_| "Timed out waiting for peer to join hotspot".to_string())?
-                        .map_err(|e| format!("TCP accept failed: {e}"))?;
-                    drop(listener);
-                    transfer(stream).await
-                })
-                .await;
-                (result, hotspot.stop().await)
+                let session = WifiSession::Host(hotspot);
+                let stream = session
+                    .while_connected(async move {
+                        let (stream, _) = timeout(budget, listener.accept())
+                            .await
+                            .map_err(|_| "Timed out waiting for peer to join hotspot".to_string())?
+                            .map_err(|e| format!("TCP accept failed: {e}"))?;
+                        Ok(stream)
+                    })
+                    .await;
+                (session, stream)
             }
+
             Self::Join(creds) => {
                 let mut options = ConnectOptions::new(creds.ssid, creds.password);
                 options.timeout = JOIN_TIMEOUT;
@@ -151,49 +148,84 @@ impl Endpoint {
                     .connect(options)
                     .await
                     .map_err(|e| format!("Failed to join hotspot: {e}"))?;
-                let result = while_connected(connection.wait_for_end(), async {
-                    let stream = connect_gateway(&connection, creds.port).await?;
-                    transfer(stream).await
-                })
-                .await;
-                (result, connection.disconnect().await)
+                let session = WifiSession::Join(connection);
+                let stream = session
+                    .while_connected(session.connect_gateway(creds.port))
+                    .await;
+                (session, stream)
             }
         };
-        if let Err(e) = cleanup {
+
+        match stream {
+            Ok(stream) => Ok((session, stream)),
+            Err(error) => {
+                session.close().await;
+                Err(error)
+            }
+        }
+    }
+}
+
+#[must_use = "Keep the Wi-Fi session alive until the TCP transfer finishes"]
+pub(super) enum WifiSession {
+    Host(WifiHotspot),
+    Join(WifiConnection<Wry>),
+}
+
+impl WifiSession {
+    pub async fn while_connected<T>(
+        &self,
+        operation: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        tokio::select! {
+            biased;
+            result = operation => result,
+            end = self.wait_for_end() => {
+                Err(end.err().unwrap_or(tauri_plugin_wifi::Error::Lost).to_string())
+            }
+        }
+    }
+
+    async fn wait_for_end(&self) -> tauri_plugin_wifi::Result<()> {
+        match self {
+            Self::Host(hotspot) => hotspot.wait_for_end().await,
+            Self::Join(connection) => connection.wait_for_end().await,
+        }
+    }
+
+    pub async fn close(self) {
+        let result = match self {
+            Self::Host(hotspot) => hotspot.stop().await,
+            Self::Join(connection) => connection.disconnect().await,
+        };
+        if let Err(e) = result {
             warn!("Nearby Wi-Fi session ended with an error: {e}");
         }
-        result
     }
-}
 
-async fn while_connected(
-    ended: impl Future<Output = tauri_plugin_wifi::Result<()>>,
-    operation: impl Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    tokio::select! {
-        biased;
-        result = operation => result,
-        end = ended => Err(end.err().unwrap_or(tauri_plugin_wifi::Error::Lost).to_string()),
-    }
-}
+    async fn connect_gateway(&self, port: u16) -> Result<TcpStream, String> {
+        let Self::Join(connection) = self else {
+            return Err("Only a Wi-Fi client can connect to the hotspot gateway".into());
+        };
+        let gateway = connection
+            .wait_for_gateway(GATEWAY_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = SocketAddr::from((gateway, port));
 
-async fn connect_gateway(connection: &WifiConnection<Wry>, port: u16) -> Result<TcpStream, String> {
-    let gateway = connection
-        .wait_for_gateway(GATEWAY_TIMEOUT)
-        .await
-        .map_err(|e| e.to_string())?;
-    let addr = SocketAddr::from((gateway, port));
-    timeout(CONNECT_TIMEOUT, async {
-        loop {
-            let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
-            #[cfg(target_os = "android")]
-            connection.bind_socket(&socket).map_err(|e| e.to_string())?;
-            if let Ok(Ok(stream)) = timeout(Duration::from_secs(3), socket.connect(addr)).await {
-                return Ok(stream);
+        timeout(CONNECT_TIMEOUT, async {
+            loop {
+                let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+                #[cfg(target_os = "android")]
+                connection.bind_socket(&socket).map_err(|e| e.to_string())?;
+                if let Ok(Ok(stream)) = timeout(Duration::from_secs(3), socket.connect(addr)).await
+                {
+                    return Ok(stream);
+                }
+                sleep(Duration::from_millis(300)).await;
             }
-            sleep(Duration::from_millis(300)).await;
-        }
-    })
-    .await
-    .map_err(|_| format!("Timed out connecting to hotspot gateway {addr}"))?
+        })
+        .await
+        .map_err(|_| format!("Timed out connecting to hotspot gateway {addr}"))?
+    }
 }

@@ -1,4 +1,4 @@
-use super::hotspot::WifiRoles;
+use super::WifiRoles;
 use humansize::{BINARY, format_size};
 use serde::{Deserialize, Serialize};
 

@@ -1,5 +1,6 @@
 mod ble;
 mod coordinator;
+mod discovery;
 mod events;
 #[cfg(target_os = "android")]
 mod service;
@@ -7,7 +8,7 @@ mod state;
 mod transfer;
 
 pub use ble::NearbyPeer;
-pub(crate) use ble::ScanVisibility;
+pub(crate) use discovery::ScanVisibility;
 #[cfg(target_os = "android")]
 pub(super) use service::init as init_service;
 pub use state::{NearbyServiceState, NearbyState};

@@ -1,18 +1,9 @@
 use super::{
-    Direction, Transfer, WifiLink,
-    crypto::{
-        DerivedSecrets, decrypt_hotspot_credentials, derive_session_secrets,
-        encrypt_hotspot_credentials, generate_x25519_keypair,
-    },
-    dialog::confirm_incoming_transfer,
-    get_file_metadata,
-    hotspot::{self, Endpoint, Host, WifiRoles},
-    protocol::{SignalMessage, TransferRequest},
-};
-use crate::nearby::{
-    NearbyState,
-    ble::{BtpSession, DiscoveryManager},
-    events::TransferReporter,
+    BleCoordinator, BtpSession, DerivedSecrets, Direction, Endpoint, HOST_TIMEOUT, Host,
+    NearbyState, PREPARE_TIMEOUT, SignalMessage, Transfer, TransferReporter, TransferRequest,
+    WifiLink, WifiRoles, confirm_incoming_transfer, decrypt_hotspot_credentials,
+    derive_session_secrets, encrypt_hotspot_credentials, generate_x25519_keypair,
+    get_file_metadata, select_host,
 };
 use flying::metadata::Type;
 use std::path::PathBuf;
@@ -23,11 +14,10 @@ use tokio::sync::{OwnedMutexGuard, watch};
 use uuid::Uuid;
 
 const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
-const HOTSPOT_READY_WAIT_TIMEOUT: Duration =
-    hotspot::HOST_TIMEOUT.saturating_add(Duration::from_secs(10));
+const HOTSPOT_READY_WAIT_TIMEOUT: Duration = HOST_TIMEOUT.saturating_add(Duration::from_secs(10));
 // A receiver that hosts replies only after confirmation, Wi-Fi permission and AP startup.
 const DECISION_TIMEOUT: Duration = INCOMING_CONFIRM_TIMEOUT
-    .saturating_add(hotspot::PREPARE_TIMEOUT)
+    .saturating_add(PREPARE_TIMEOUT)
     .saturating_add(HOTSPOT_READY_WAIT_TIMEOUT);
 
 pub struct Negotiation {
@@ -69,7 +59,7 @@ pub async fn send_to_peer(
         .try_acquire_transfer()
         .await
         .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
-    if !state.peers.contains(&ble_address) {
+    if !state.peers.lock().unwrap().contains(&ble_address) {
         return Err("Nearby peer not found".into());
     }
     let meta = get_file_metadata(&app, &file_uri).await?;
@@ -210,7 +200,8 @@ impl Negotiation {
 
     pub async fn receive(
         app: &AppHandle,
-        state: &NearbyState,
+        coordinator: &BleCoordinator,
+        running: watch::Receiver<bool>,
         session: &mut BtpSession<'_>,
     ) -> Result<Option<Transfer>, String> {
         let SignalMessage::TransferOffer {
@@ -226,10 +217,10 @@ impl Negotiation {
         else {
             return Err("Expected a transfer offer".into());
         };
-        if !state.discovery.is_running() {
+        if !*running.borrow() {
             return Ok(None);
         }
-        let Some(permit) = state.ble.try_acquire_transfer().await else {
+        let Some(permit) = coordinator.try_acquire_transfer().await else {
             decline(session, Some("Another Nearby transfer is in progress")).await;
             return Ok(None);
         };
@@ -251,7 +242,7 @@ impl Negotiation {
         let result = {
             let mut pending = PendingReceive(Some(&negotiation.reporter));
             let result = negotiation
-                .respond_to_offer(&state.discovery, session, wifi, &x25519_pubkey)
+                .respond_to_offer(&running, session, wifi, &x25519_pubkey)
                 .await;
             pending.0 = None;
             result
@@ -263,7 +254,7 @@ impl Negotiation {
 
     async fn respond_to_offer(
         &self,
-        discovery: &DiscoveryManager,
+        running: &watch::Receiver<bool>,
         session: &mut BtpSession<'_>,
         sender_wifi: WifiRoles,
         public_key: &[u8; 32],
@@ -274,7 +265,7 @@ impl Negotiation {
             confirm_incoming_transfer(&self.app, &self.request),
         );
         let accepted = session.wait(confirmation).await?.unwrap_or(false);
-        if !accepted || !discovery.is_running() {
+        if !accepted || !*running.borrow() {
             decline(session, None).await;
             self.reporter.rejected(None);
             return Ok(None);
@@ -322,7 +313,7 @@ impl Negotiation {
         let secrets = derive_session_secrets(private, public_key, req.request_id)?;
         let output_dir = PathBuf::from(crate::utils::get_default_folder(self.app.clone())?);
         let wifi = WifiRoles::prepare(&self.app).await?;
-        let host = hotspot::select_host(platform(), wifi, &req.sender_os, sender_wifi)?;
+        let host = select_host(platform(), wifi, &req.sender_os, sender_wifi)?;
         let (endpoint, hotspot_enc) = match host {
             Host::Receiver => {
                 let (endpoint, enc) = self.start_host(&secrets).await?;
