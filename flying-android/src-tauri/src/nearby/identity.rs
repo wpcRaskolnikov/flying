@@ -3,6 +3,8 @@ use tauri_plugin_ble::{GattProfile, PeripheralOptions, ScanResult};
 use uuid::{Uuid, uuid};
 
 pub(super) const SERVICE: Uuid = uuid!("f2000001-466c-7969-6e67-41697244726f");
+const WRITE: Uuid = uuid!("f2000002-466c-7969-6e67-41697244726f");
+const INDICATE: Uuid = uuid!("f2000003-466c-7969-6e67-41697244726f");
 
 // Fits in Android's legacy scan response and leaves room for the desktop hostname.
 pub(super) const NICKNAME_BYTES: usize = 12;
@@ -28,11 +30,7 @@ pub struct NearbyPeerDto {
 }
 
 pub(super) fn profile() -> GattProfile {
-    GattProfile::new(
-        SERVICE,
-        uuid!("f2000002-466c-7969-6e67-41697244726f"),
-        uuid!("f2000003-466c-7969-6e67-41697244726f"),
-    )
+    GattProfile::new(SERVICE, WRITE, INDICATE)
 }
 
 fn fnv1a(bytes: impl Iterator<Item = u8>) -> u32 {

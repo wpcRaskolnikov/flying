@@ -1,7 +1,7 @@
 #[cfg(target_os = "android")]
 use super::service::NearbyService;
 use crate::nearby::{
-    NearbyState, ScanVisibility, btp,
+    NearbyState, btp,
     crypto::{
         DerivedSecrets, decrypt_hotspot_credentials, derive_session_secrets,
         encrypt_hotspot_credentials, generate_x25519_keypair,
@@ -17,7 +17,9 @@ use flying::metadata::{Metadata, Type};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(target_os = "android")]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
 use tauri_plugin_os::platform;
@@ -70,27 +72,26 @@ pub(crate) async fn send_to_peer(
     device_id: String,
     file_uri: String,
 ) -> Result<String, String> {
-    if !*state.running.borrow() {
+    if !state.discovery.is_running() {
         return Err("Nearby discovery is not running".into());
     }
     let permit = state
-        .transfer_lock
-        .clone()
-        .try_lock_owned()
-        .map_err(|_| "Another Nearby transfer is in progress".to_string())?;
+        .ble
+        .try_acquire_transfer()
+        .await
+        .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
     let peer = state
-        .lookup_peer(&device_id)
+        .peers
+        .pin(&device_id)
         .ok_or_else(|| format!("Nearby peer not found: {device_id}"))?;
 
     let meta = get_file_metadata(&app, &file_uri).await?;
     let is_folder = meta.transfer_type == Type::Folder;
     let request_id = Uuid::new_v4();
 
-    let sender_name = state.config.lock().unwrap().device_name.clone();
+    let sender_name = state.discovery.config().device_name;
 
-    let state_clone = state.clone();
-    let peer_key = peer.device_id;
-    *state_clone.active_outbound_peer.lock().unwrap() = Some(peer_key.clone());
+    let state = state.clone();
 
     tauri::async_runtime::spawn(async move {
         let request = IncomingTransferRequest {
@@ -105,22 +106,16 @@ pub(crate) async fn send_to_peer(
             app,
             request,
             direction: Direction::Send {
-                device_id: peer_key.clone(),
+                device_id,
                 file_uri,
             },
             _permit: permit,
         };
-        match transfer
-            .negotiate_send(&state_clone, &peer.ble_address)
-            .await
-        {
+        match transfer.negotiate_send(&state, &peer.ble_address).await {
             Ok(Some(ready)) => transfer.run(ready).await,
             Ok(None) => (),
             Err(error) => transfer.status("error", None, Some(error)),
         }
-
-        state_clone.refresh_peer(&peer_key);
-        *state_clone.active_outbound_peer.lock().unwrap() = None;
     });
 
     Ok(request_id.to_string())
@@ -161,10 +156,10 @@ async fn negotiate_inbound(
     else {
         return Err("Expected a transfer offer".into());
     };
-    if !*state.running.borrow() {
+    if !state.discovery.is_running() {
         return Ok(None);
     }
-    let Ok(permit) = state.transfer_lock.clone().try_lock_owned() else {
+    let Some(permit) = state.ble.try_acquire_transfer().await else {
         decline(session, Some("Another Nearby transfer is in progress")).await;
         return Ok(None);
     };
@@ -230,25 +225,9 @@ struct NegotiatedTransfer {
 
 impl Transfer {
     fn status(&self, status: &str, progress: Option<u8>, message: Option<String>) {
-        let channel = (!matches!(status, "waiting" | "rejected")).then(|| "hotspot".to_string());
-        self.emit_status(status, progress, message, channel);
-    }
-
-    fn preparing_request(&self, message: &str) {
-        self.emit_status("connecting", None, Some(message.into()), None);
-    }
-
-    fn emit_status(
-        &self,
-        status: &str,
-        progress: Option<u8>,
-        message: Option<String>,
-        channel: Option<String>,
-    ) {
-        let req = &self.request;
         #[cfg(target_os = "android")]
         self.app.state::<NearbyService>().update(
-            &req.request_id.to_string(),
+            &self.request.request_id.to_string(),
             matches!(self.direction, Direction::Receive),
             status,
             progress,
@@ -259,10 +238,8 @@ impl Transfer {
                     EVENT_SEND_STATUS,
                     NearbySendStatusEvent {
                         device_id: device_id.clone(),
-                        request_id: req.request_id.to_string(),
                         status: status.to_string(),
                         progress,
-                        channel,
                         message,
                     },
                 );
@@ -271,12 +248,10 @@ impl Transfer {
                 let _ = self.app.emit(
                     EVENT_RECEIVE_STATUS,
                     NearbyReceiveStatusEvent {
-                        request_id: req.request_id.to_string(),
-                        sender_name: req.sender_name.to_string(),
-                        file_name: req.file_name.to_string(),
+                        sender_name: self.request.sender_name.clone(),
+                        file_name: self.request.file_name.clone(),
                         status: status.to_string(),
                         progress,
-                        channel,
                         message,
                     },
                 );
@@ -293,17 +268,16 @@ impl Transfer {
         state: &NearbyState,
         address: &str,
     ) -> Result<Option<NegotiatedTransfer>, String> {
-        self.preparing_request("Checking Wi-Fi access…");
-        let mut running = state.running.subscribe();
+        self.connecting("Checking Wi-Fi access…");
+        let mut running = state.discovery.subscribe();
         if !*running.borrow() {
             return Err("Nearby discovery stopped".into());
         }
         let wifi = WifiRoles::prepare(&self.app).await?;
-        self.preparing_request("Connecting to device…");
-        let scan = self.app.state::<ScanVisibility>();
+        self.connecting("Connecting to device…");
         let exchange = async {
             let mut session = btp::Session::connect(&self.app, address).await?;
-            self.preparing_request("Sending transfer request…");
+            self.connecting("Sending transfer request…");
             let result = self.offer(&mut session, wifi).await;
             if let Err(error) = session.close().await {
                 tracing::warn!("Failed to close Nearby BLE connection: {error}");
@@ -313,7 +287,7 @@ impl Transfer {
         tokio::select! {
             biased;
             _ = running.changed() => Err("Nearby discovery stopped".into()),
-            result = scan.with_scan_paused(exchange) => result,
+            result = exchange => result,
         }
     }
 
@@ -336,7 +310,7 @@ impl Transfer {
             confirm_incoming_transfer(&self.app, &self.request),
         );
         let accepted = session.wait(confirmation).await?.unwrap_or(false);
-        if !accepted || !*state.running.borrow() {
+        if !accepted || !state.discovery.is_running() {
             decline(session, None).await;
             self.status("rejected", None, None);
             return Ok(None);

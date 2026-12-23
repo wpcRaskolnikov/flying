@@ -1,4 +1,5 @@
 mod btp;
+mod coordinator;
 mod crypto;
 mod dialog;
 mod discovery;
@@ -13,7 +14,6 @@ mod state;
 mod transfer;
 
 pub(crate) use discovery::ScanVisibility;
-use discovery::{release_discovery, start_ble_internal, stop_ble_internal};
 pub use identity::NearbyPeerDto;
 #[cfg(target_os = "android")]
 pub(super) use service::init as init_service;
@@ -30,13 +30,20 @@ pub fn setup(app: &AppHandle) {
     let state = Arc::new(NearbyState::new(app));
     app.manage(state.clone());
 
-    tauri::async_runtime::spawn(peers::sweep_expired(app.clone(), state.clone()));
     #[cfg(desktop)]
-    tauri::async_runtime::spawn(discovery::watch_window_visibility(
-        app.clone(),
-        state.running.subscribe(),
-    ));
-    tauri::async_runtime::spawn(discovery::watch_ble_recovery(app.clone(), state));
+    {
+        let app = app.clone();
+        let running = state.discovery.subscribe();
+        tauri::async_runtime::spawn(async move {
+            app.state::<ScanVisibility>()
+                .watch_windows(&app, running)
+                .await;
+        });
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        state.discovery.watch_recovery(&app).await;
+    });
 }
 
 #[tauri::command]
@@ -52,10 +59,8 @@ pub async fn nearby_start(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    state.config.lock().unwrap().enabled = true;
-
-    let result = start_ble_internal(&app, state.inner(), true).await;
-    state.publish(&app, result).await
+    let result = state.discovery.set_enabled(&app, true).await;
+    state.finish_config_change(&app, result).await
 }
 
 #[tauri::command]
@@ -63,10 +68,8 @@ pub async fn nearby_stop(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    state.config.lock().unwrap().enabled = false;
-
-    let result = stop_ble_internal(&app, state.inner()).await;
-    state.publish(&app, result).await
+    let result = state.discovery.set_enabled(&app, false).await;
+    state.finish_config_change(&app, result).await
 }
 
 #[tauri::command]
@@ -76,49 +79,12 @@ pub async fn update_nearby_config(
     device_name: Option<String>,
     enabled: Option<bool>,
 ) -> Result<NearbyServiceState, String> {
-    let mut name_changed = false;
-    let mut desired_enabled = None;
+    let result = state
+        .discovery
+        .update_config(&app, device_name, enabled)
+        .await;
 
-    {
-        let mut cfg = state.config.lock().unwrap();
-        if let Some(name) = device_name {
-            let trimmed = name.trim().to_string();
-            if trimmed.len() > identity::NICKNAME_BYTES {
-                return Err(format!(
-                    "BLE nicknames must fit in {} UTF-8 bytes",
-                    identity::NICKNAME_BYTES
-                ));
-            }
-            if cfg!(target_os = "android") && trimmed.contains(char::is_control) {
-                return Err("Android BLE nicknames cannot contain control characters".into());
-            }
-            if !trimmed.is_empty() && trimmed != cfg.device_name {
-                cfg.device_name = trimmed;
-                name_changed = true;
-            }
-        }
-        if let Some(en) = enabled
-            && en != cfg.enabled
-        {
-            cfg.enabled = en;
-            desired_enabled = Some(en);
-        }
-    }
-
-    let result = match desired_enabled {
-        Some(false) => stop_ble_internal(&app, state.inner()).await,
-        Some(true) => start_ble_internal(&app, state.inner(), true).await,
-        None if name_changed && *state.running.borrow() => {
-            let stopped = release_discovery(&mut *state.discovery.lock().await).await;
-            match stopped {
-                Ok(()) => start_ble_internal(&app, state.inner(), false).await,
-                Err(error) => Err(error),
-            }
-        }
-        None => Ok(()),
-    };
-
-    state.publish(&app, result).await
+    state.finish_config_change(&app, result).await
 }
 
 #[tauri::command]

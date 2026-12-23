@@ -1,299 +1,337 @@
 #[cfg(target_os = "android")]
-use super::service::{self, NearbyService};
-use crate::nearby::{
-    NearbyPeerDto, NearbyState, btp, events::EVENT_PEERS_UPDATED, identity,
-    peers::upsert_tracked_peer, transfer::handle_inbound_signal,
+use super::service::NearbyService;
+use super::{
+    NearbyState, btp,
+    events::{EVENT_AVAILABILITY_CHANGED, EVENT_STOPPED},
+    identity,
+    state::{ConfigChange, NearbyConfig},
+    transfer::handle_inbound_signal,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_ble::{BleExt, PermissionState};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tauri_plugin_ble::{BleExt, BlePeripheral, PermissionState};
+use tokio::sync::{Mutex, oneshot, watch};
 use tracing::{info, warn};
 
+const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
 
-pub(crate) struct Discovery {
-    stop: oneshot::Sender<()>,
+pub(super) struct DiscoveryManager {
+    current: Mutex<Option<Discovery>>,
+    config: watch::Sender<NearbyConfig>,
+    running: watch::Sender<bool>,
+}
+
+impl DiscoveryManager {
+    pub(super) fn new(config: NearbyConfig) -> Self {
+        Self {
+            current: Mutex::new(None),
+            config: watch::channel(config).0,
+            running: watch::channel(false).0,
+        }
+    }
+
+    pub(super) fn config(&self) -> NearbyConfig {
+        self.config.borrow().clone()
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        *self.running.borrow()
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.running.subscribe()
+    }
+
+    pub(super) async fn set_enabled(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+    ) -> Result<ConfigChange, String> {
+        self.apply(app, |config| {
+            config.enabled = enabled;
+            Ok(ConfigChange::SetEnabled(enabled))
+        })
+        .await
+    }
+
+    pub(super) async fn update_config(
+        &self,
+        app: &AppHandle,
+        name: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<ConfigChange, String> {
+        self.apply(app, |config| config.update(name, enabled)).await
+    }
+
+    async fn apply(
+        &self,
+        app: &AppHandle,
+        update: impl FnOnce(&mut NearbyConfig) -> Result<ConfigChange, String>,
+    ) -> Result<ConfigChange, String> {
+        let mut current = self.current.lock().await;
+        let mut config = self.config();
+        let change = update(&mut config)?;
+        if change == ConfigChange::Unchanged {
+            return Ok(change);
+        }
+
+        let ready = config.ready();
+        self.config.send_replace(config);
+        match change {
+            ConfigChange::SetEnabled(false) => {
+                let result = match current.take() {
+                    Some(discovery) => discovery.stop().await,
+                    None => Ok(()),
+                };
+                let _ = app.emit(EVENT_STOPPED, ());
+                result?;
+            }
+            ConfigChange::SetEnabled(true) if ready && !self.is_running() => {
+                #[cfg(target_os = "android")]
+                {
+                    if !Self::request_permissions(app).await? {
+                        return Ok(ConfigChange::Unchanged);
+                    }
+                }
+                if let Some(discovery) = current.take() {
+                    let _ = discovery.stop().await;
+                }
+                *current = Some(self.start(app).await?);
+            }
+            ConfigChange::Rename if self.is_running() => {
+                if let Some(discovery) = current.take() {
+                    discovery.stop().await?;
+                }
+                if ready {
+                    *current = Some(self.start(app).await?);
+                }
+            }
+            _ => return Ok(ConfigChange::Unchanged),
+        }
+        Ok(change)
+    }
+
+    #[cfg(target_os = "android")]
+    async fn request_permissions(app: &AppHandle) -> Result<bool, String> {
+        let ble = app.ble();
+        if ble.request_permissions().await.map_err(|e| e.to_string())? != PermissionState::Granted {
+            return Err("Bluetooth permissions not granted".into());
+        }
+        let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
+        if !caps.has_adapter {
+            return Err("No Bluetooth adapter detected".into());
+        }
+        if !caps.enabled {
+            // Cancelling the system dialog leaves Nearby enabled for silent recovery.
+            return ble.request_enable().await.map_err(|e| e.to_string());
+        }
+        Ok(true)
+    }
+
+    async fn start(&self, app: &AppHandle) -> Result<Discovery, String> {
+        let config = self.config();
+        let server = Self::start_peripheral(app, &config.device_name).await?;
+        self.running.send_replace(true);
+        #[cfg(target_os = "android")]
+        app.state::<NearbyService>().set_listening(true);
+        let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
+        info!("Nearby BLE advertising and BTP signaling started");
+        Ok(Discovery::spawn(app.clone(), server))
+    }
+
+    async fn start_peripheral(app: &AppHandle, device_name: &str) -> Result<BlePeripheral, String> {
+        let ble = app.ble();
+        if ble.check_permissions().await.map_err(|e| e.to_string())? != PermissionState::Granted {
+            return Err("Bluetooth permissions not granted".into());
+        }
+        let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
+        if !caps.has_adapter {
+            return Err("No Bluetooth adapter detected".into());
+        }
+        if !caps.enabled {
+            return Err("Bluetooth is turned off".into());
+        }
+        ble.start_peripheral(identity::advertising(device_name))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn watch_recovery(&self, app: &AppHandle) {
+        let mut running = self.subscribe();
+        let mut config = self.config.subscribe();
+        while running.wait_for(|running| !*running).await.is_ok() {
+            if config.wait_for(NearbyConfig::ready).await.is_err() {
+                return;
+            }
+            if let Err(error) = self.recover(app).await {
+                warn!("Nearby BLE unavailable: {error}");
+            }
+            tokio::time::sleep(RECOVERY_DELAY).await;
+        }
+    }
+
+    async fn recover(&self, app: &AppHandle) -> Result<(), String> {
+        let Ok(mut current) = self.current.try_lock() else {
+            return Ok(());
+        };
+        if self.is_running() || !self.config.borrow().ready() {
+            return Ok(());
+        }
+        let state = app.state::<Arc<NearbyState>>();
+        let ble = app.ble();
+        if matches!(ble.check_permissions().await, Ok(PermissionState::Granted))
+            && ble.capabilities().await.is_ok_and(|caps| caps.enabled)
+            && let Some(_recovery) = state.ble.try_acquire_recovery()
+        {
+            // A disconnected peripheral may still be finishing native cleanup.
+            if let Some(discovery) = current.take() {
+                let _ = discovery.stop().await;
+            }
+            *current = Some(self.start(app).await?);
+        }
+        Ok(())
+    }
+}
+
+struct Discovery {
+    stop_tx: oneshot::Sender<()>,
     task: tauri::async_runtime::JoinHandle<Result<(), String>>,
 }
 
-#[derive(Default)]
-struct ScanPolicy {
-    visible: bool,
-    paused: bool,
-}
-
-impl ScanPolicy {
-    fn should_scan(&self) -> bool {
-        self.visible && !self.paused
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ScanVisibility {
-    policy: watch::Sender<ScanPolicy>,
-    active: AsyncMutex<()>,
-}
-
-impl ScanVisibility {
-    pub(crate) fn set(&self, visible: bool) {
-        self.policy.send_if_modified(|current| {
-            let changed = current.visible != visible;
-            current.visible = visible;
-            changed
-        });
+impl Discovery {
+    fn spawn(app: AppHandle, server: BlePeripheral) -> Self {
+        let (stop_tx, stopped) = oneshot::channel();
+        let task = tauri::async_runtime::spawn(Self::run(app, server, stopped));
+        Self { stop_tx, task }
     }
 
-    pub(crate) async fn with_scan_paused<F: Future>(&self, exchange: F) -> F::Output {
-        // The transfer lock admits just one sender. Reset the pause on cancellation too.
-        let _pause = ScanPause(self);
-        self.policy.send_modify(|policy| policy.paused = true);
-        // The scan task holds this lock until native scan cleanup has completed.
-        drop(self.active.lock().await);
-        exchange.await
+    async fn stop(self) -> Result<(), String> {
+        let _ = self.stop_tx.send(());
+        self.task.await.map_err(|e| e.to_string())?
     }
-}
 
-struct ScanPause<'a>(&'a ScanVisibility);
-
-impl Drop for ScanPause<'_> {
-    fn drop(&mut self) {
-        self.0.policy.send_modify(|policy| policy.paused = false);
-    }
-}
-
-#[cfg(desktop)]
-pub(crate) async fn watch_window_visibility(app: AppHandle, mut running: watch::Receiver<bool>) {
-    let visibility = app.state::<ScanVisibility>();
-    while running.wait_for(|running| *running).await.is_ok() {
-        while *running.borrow_and_update() {
-            // Minimize and hide do not have a portable Tauri window event.
-            visibility.set(app.webview_windows().values().any(|window| {
-                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
-            }));
-            tokio::select! {
-                _ = running.changed() => (),
-                _ = tokio::time::sleep(Duration::from_millis(500)) => (),
-            }
-        }
-        visibility.set(false);
-    }
-}
-
-pub(crate) async fn watch_ble_recovery(app: AppHandle, state: Arc<NearbyState>) {
-    let mut running = state.running.subscribe();
-    loop {
-        if *running.borrow_and_update() {
-            if running.changed().await.is_err() {
-                break;
-            }
-        } else {
-            if state.config.lock().unwrap().enabled
-                && matches!(
-                    app.ble().check_permissions().await,
-                    Ok(PermissionState::Granted)
-                )
-                && app
-                    .ble()
-                    .capabilities()
-                    .await
-                    .is_ok_and(|caps| caps.enabled)
-                && let Ok(_transfer) = state.transfer_lock.try_lock()
-                && let Err(e) = start_ble_internal(&app, &state, false).await
-            {
-                warn!("Nearby BLE unavailable: {e}");
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    }
-}
-
-pub(crate) async fn release_discovery(slot: &mut Option<Discovery>) -> Result<(), String> {
-    if let Some(Discovery { stop, task }) = slot.take() {
-        let _ = stop.send(());
-        task.await.map_err(|e| e.to_string())??;
-    }
-    Ok(())
-}
-
-pub(crate) async fn start_ble_internal(
-    app: &AppHandle,
-    state: &Arc<NearbyState>,
-    request_perms: bool,
-) -> Result<(), String> {
-    let mut slot = state.discovery.lock().await;
-    {
-        let config = state.config.lock().unwrap();
-        // On first launch the frontend supplies the nickname after startup.
-        if !config.enabled || config.device_name.is_empty() || *state.running.borrow() {
-            return Ok(());
-        }
-    }
-    let _ = release_discovery(&mut slot).await;
-    let result = start_ble(app, state, request_perms).await;
-    *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
-    let Some(discovery) = result? else {
-        return Ok(());
-    };
-    *slot = Some(discovery);
-    drop(slot);
-    #[cfg(target_os = "android")]
-    if request_perms {
-        service::request_notifications(app).await;
-    }
-    Ok(())
-}
-
-async fn start_ble(
-    app: &AppHandle,
-    state: &Arc<NearbyState>,
-    request_perms: bool,
-) -> Result<Option<Discovery>, String> {
-    let ble = app.ble();
-    let permission = if request_perms {
-        ble.request_permissions().await
-    } else {
-        ble.check_permissions().await
-    };
-    if permission.map_err(|e| e.to_string())? != PermissionState::Granted {
-        return Err("Bluetooth permissions not granted".into());
-    }
-    let caps = ble.capabilities().await.map_err(|e| e.to_string())?;
-    if !caps.has_adapter {
-        return Err("No Bluetooth adapter detected".into());
-    }
-    if !caps.enabled {
-        if !cfg!(target_os = "android") || !request_perms {
-            return Err("Bluetooth is turned off".into());
-        }
-        #[cfg(target_os = "android")]
-        if !ble.request_enable().await.map_err(|e| e.to_string())? {
-            return Ok(None);
-        }
-    }
-    let options = identity::advertising(&state.config.lock().unwrap().device_name);
-    let mut server = ble
-        .start_peripheral(options)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (stop, stopped) = oneshot::channel();
-    let (stop_scan, scan_stopped) = oneshot::channel();
-    let app = app.clone();
-    let state = state.clone();
-    state.running.send_replace(true);
-    #[cfg(target_os = "android")]
-    app.state::<NearbyService>().set_listening(true);
-    let _ = app.emit("nearby-availability-changed", ());
-    info!("Nearby BLE advertising and BTP signaling started");
-    let task = tauri::async_runtime::spawn(async move {
-        let serve = async {
+    async fn run(
+        app: AppHandle,
+        mut server: BlePeripheral,
+        stopped: oneshot::Receiver<()>,
+    ) -> Result<(), String> {
+        let state = app.state::<Arc<NearbyState>>();
+        let (scan, shutdown) = tokio::join!(Self::scan(&app), async {
             tokio::select! {
                 _ = stopped => (),
-                _ = async {
-                    loop {
-                        match btp::Session::accept(&mut server).await {
-                            Ok(Some(session)) => handle_inbound_signal(&app, &state, session).await,
-                            Ok(None) => break,
-                            Err(error) => warn!("Nearby BTP handshake failed: {error}"),
-                        }
-                    }
-                } => (),
+                _ = Self::serve(&app, &mut server) => (),
+                _ = state.peers.sweep_expired(&app) => (),
             }
-            let _ = stop_scan.send(());
-            state.running.send_replace(false);
+            state.discovery.running.send_replace(false);
             #[cfg(target_os = "android")]
             app.state::<NearbyService>().set_listening(false);
             server.stop().await.map_err(|e| e.to_string())
-        };
-        let (scan, server) = tokio::join!(scan_when_visible(&app, &state, scan_stopped), serve);
-        state.peers.lock().unwrap().clear();
-        let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
-        let result = scan.and(server);
-        *state.last_error.lock().unwrap() = result.as_ref().err().cloned();
-        let _ = app.emit("nearby-availability-changed", ());
-        result
-    });
-    Ok(Some(Discovery { stop, task }))
-}
+        });
 
-async fn scan_when_visible(
-    app: &AppHandle,
-    state: &NearbyState,
-    mut stopped: oneshot::Receiver<()>,
-) -> Result<(), String> {
-    enum ScanExit {
-        Stopped,
-        Paused,
-        Ended,
+        state.peers.clear(&app);
+        let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
+        scan.and(shutdown)
     }
 
-    let control = app.state::<ScanVisibility>();
-    let mut policy = control.policy.subscribe();
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut stopped => return Ok(()),
-            ready = policy.wait_for(ScanPolicy::should_scan) => {
-                if ready.is_err() {
-                    return Ok(());
-                }
+    async fn serve(app: &AppHandle, server: &mut BlePeripheral) {
+        let state = app.state::<Arc<NearbyState>>();
+        loop {
+            match btp::Session::accept(server).await {
+                Ok(Some(session)) => handle_inbound_signal(app, &state, session).await,
+                Ok(None) => break,
+                Err(error) => warn!("Nearby BTP handshake failed: {error}"),
             }
         }
+    }
 
-        let active = control.active.lock().await;
-        // A pause may have started between the visibility check and taking the lock.
-        if !policy.borrow().should_scan() {
-            continue;
+    async fn scan(app: &AppHandle) -> Result<(), String> {
+        enum ScanExit {
+            Stopped,
+            Paused,
+            Ended,
         }
-        match app.ble().start_scan(&[identity::SERVICE]).await {
-            Ok(mut scan) => {
-                let exit = tokio::select! {
-                    biased;
-                    _ = &mut stopped => ScanExit::Stopped,
-                    _ = policy.wait_for(|policy| !policy.should_scan()) => ScanExit::Paused,
-                    _ = async {
-                        while let Some(report) = scan.recv().await {
-                            let peer = identity::peer(report);
-                            upsert_tracked_peer(&mut state.peers.lock().unwrap(), peer);
-                            let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
-                        }
-                    } => ScanExit::Ended,
-                };
-                let result = scan.stop().await;
-                match exit {
-                    ScanExit::Stopped => return result.map_err(|e| e.to_string()),
-                    ScanExit::Paused => {
-                        if let Err(e) = result {
+
+        let state = app.state::<Arc<NearbyState>>();
+        let mut running = state.discovery.subscribe();
+        if !*running.borrow() {
+            return Ok(());
+        }
+        let mut visible = app.state::<ScanVisibility>().0.subscribe();
+        loop {
+            let (active, transfer_started) = tokio::select! {
+                biased;
+                _ = running.changed() => return Ok(()),
+                ready = async {
+                    let _ = visible.wait_for(|visible| *visible).await;
+                    state.ble.acquire_scan().await
+                } => ready,
+            };
+            // The window may have been hidden while waiting for a transfer to finish.
+            if !*visible.borrow() {
+                continue;
+            }
+            match app.ble().start_scan(&[identity::SERVICE]).await {
+                Ok(mut scan) => {
+                    let exit = tokio::select! {
+                        biased;
+                        _ = running.changed() => ScanExit::Stopped,
+                        _ = transfer_started => ScanExit::Paused,
+                        _ = visible.wait_for(|visible| !*visible) => ScanExit::Paused,
+                        _ = async {
+                            while let Some(report) = scan.recv().await {
+                                state.peers.track(app, identity::peer(report));
+                            }
+                        } => ScanExit::Ended,
+                    };
+                    match (exit, scan.stop().await) {
+                        (ScanExit::Stopped, result) => return result.map_err(|e| e.to_string()),
+                        (ScanExit::Paused, Ok(())) => continue,
+                        (ScanExit::Paused, Err(e)) => {
                             warn!("Could not stop Nearby BLE scan: {e}");
+                            continue;
                         }
-                        continue;
+                        (ScanExit::Ended, Ok(())) => warn!("Nearby BLE scan ended unexpectedly"),
+                        (ScanExit::Ended, Err(e)) => warn!("Nearby BLE scan failed: {e}"),
                     }
-                    ScanExit::Ended => match result {
-                        Ok(()) => warn!("Nearby BLE scan ended unexpectedly"),
-                        Err(e) => warn!("Nearby BLE scan failed: {e}"),
-                    },
                 }
+                Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
             }
-            Err(e) => warn!("Could not start Nearby BLE scan: {e}"),
-        }
 
-        drop(active);
-        // A scan error must not shut down advertising or trigger a tight restart loop.
-        tokio::select! {
-            biased;
-            _ = &mut stopped => return Ok(()),
-            _ = tokio::time::sleep(SCAN_RETRY_DELAY) => (),
+            drop(active);
+            // A scan error must not shut down advertising or trigger a tight restart loop.
+            tokio::select! {
+                biased;
+                _ = running.changed() => return Ok(()),
+                _ = tokio::time::sleep(SCAN_RETRY_DELAY) => (),
+            }
         }
     }
 }
 
-pub(crate) async fn stop_ble_internal(
-    app: &AppHandle,
-    state: &Arc<NearbyState>,
-) -> Result<(), String> {
-    let mut slot = state.discovery.lock().await;
-    let result = release_discovery(&mut slot).await;
-    let _ = app.emit("nearby-stopped", ());
-    result
+#[derive(Default)]
+pub(crate) struct ScanVisibility(watch::Sender<bool>);
+
+impl ScanVisibility {
+    pub(super) fn set(&self, visible: bool) {
+        self.0
+            .send_if_modified(|current| std::mem::replace(current, visible) != visible);
+    }
+
+    #[cfg(desktop)]
+    pub(super) async fn watch_windows(&self, app: &AppHandle, mut running: watch::Receiver<bool>) {
+        while running.wait_for(|running| *running).await.is_ok() {
+            while *running.borrow_and_update() {
+                self.set(app.webview_windows().values().any(|window| {
+                    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+                }));
+                tokio::select! {
+                    _ = running.changed() => (),
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => (),
+                }
+            }
+            self.set(false);
+        }
+    }
 }

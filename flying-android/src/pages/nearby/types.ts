@@ -19,7 +19,7 @@ export interface ServiceStatus {
     ignoringBatteryOptimizations: boolean | null;
     backgroundRestricted: boolean | null;
   } | null;
-  error: string | null;
+
 }
 
 export interface NearbyServiceState extends ServiceStatus {
@@ -29,6 +29,5 @@ export interface NearbyServiceState extends ServiceStatus {
 export interface NearbyTransfer {
   status: "waiting" | "connecting" | "transferring" | "completed" | "rejected" | "error";
   progress: number | null;
-  channel: string | null;
   message: string | null;
 }

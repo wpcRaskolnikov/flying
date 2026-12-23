@@ -1,37 +1,84 @@
-use crate::nearby::{
-    NearbyPeerDto, NearbyState, events::EVENT_PEERS_UPDATED, identity::DeviceKind,
-};
+use super::{NearbyPeerDto, events::EVENT_PEERS_UPDATED, identity::DeviceKind};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const PEER_TTL: Duration = Duration::from_secs(30);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
-pub(crate) struct TrackedPeer {
+struct TrackedPeer {
     peer: NearbyPeerDto,
     first_seen: Instant,
     last_seen: Instant,
+    pins: usize,
 }
 
-impl NearbyState {
-    pub(crate) fn snapshot_peers(&self) -> Vec<NearbyPeerDto> {
+#[derive(Default)]
+pub(super) struct PeerRegistry {
+    peers: Mutex<HashMap<String, TrackedPeer>>,
+}
+
+pub(super) struct PinnedPeer {
+    registry: Arc<PeerRegistry>,
+    device_id: String,
+    pub(super) ble_address: String,
+}
+
+impl Drop for PinnedPeer {
+    fn drop(&mut self) {
+        let mut peers = self.registry.peers.lock().unwrap();
+        // Discovery may have cleared the registry during a Wi-Fi transfer.
+        if let Some(peer) = peers.get_mut(&self.device_id)
+            && peer.pins > 0
+        {
+            peer.pins -= 1;
+            peer.last_seen = Instant::now();
+        }
+    }
+}
+
+impl PeerRegistry {
+    pub(super) fn snapshot(&self) -> Vec<NearbyPeerDto> {
         peers_in_discovery_order(&self.peers.lock().unwrap())
     }
 
-    pub(crate) fn lookup_peer(&self, device_id: &str) -> Option<NearbyPeerDto> {
-        self.peers
-            .lock()
-            .unwrap()
-            .get(device_id)
-            .map(|t| t.peer.clone())
+    pub(super) fn pin(self: &Arc<Self>, device_id: &str) -> Option<PinnedPeer> {
+        let mut peers = self.peers.lock().unwrap();
+        let tracked = peers.get_mut(device_id)?;
+        tracked.pins += 1;
+        Some(PinnedPeer {
+            registry: self.clone(),
+            device_id: device_id.to_owned(),
+            ble_address: tracked.peer.ble_address.clone(),
+        })
     }
 
-    pub(crate) fn refresh_peer(&self, device_id: &str) {
-        if let Some(tracked) = self.peers.lock().unwrap().get_mut(device_id) {
-            tracked.last_seen = Instant::now();
+    pub(super) fn track(&self, app: &AppHandle, peer: NearbyPeerDto) {
+        upsert_tracked_peer(&mut self.peers.lock().unwrap(), peer);
+        let _ = app.emit(EVENT_PEERS_UPDATED, self.snapshot());
+    }
+
+    pub(super) fn clear(&self, app: &AppHandle) {
+        self.peers.lock().unwrap().clear();
+        let _ = app.emit(EVENT_PEERS_UPDATED, Vec::<NearbyPeerDto>::new());
+    }
+
+    pub(super) async fn sweep_expired(&self, app: &AppHandle) {
+        let mut interval = tokio::time::interval(PEER_SWEEP_INTERVAL);
+        loop {
+            interval.tick().await;
+            if self.expire(Instant::now()) {
+                let _ = app.emit(EVENT_PEERS_UPDATED, self.snapshot());
+            }
         }
+    }
+
+    fn expire(&self, now: Instant) -> bool {
+        let mut peers = self.peers.lock().unwrap();
+        let before = peers.len();
+        peers.retain(|_, peer| peer.pins > 0 || now.duration_since(peer.last_seen) <= PEER_TTL);
+        peers.len() != before
     }
 }
 
@@ -41,17 +88,62 @@ fn peers_in_discovery_order(map: &HashMap<String, TrackedPeer>) -> Vec<NearbyPee
     peers.into_iter().map(|t| t.peer.clone()).collect()
 }
 
-#[test]
-fn peer_order_survives_signal_changes_and_address_rotation() {
-    let mut peers = HashMap::new();
-    let report = |id: &str, name: &str, rssi| NearbyPeerDto {
+#[cfg(test)]
+fn report(id: &str, name: &str, rssi: i16) -> NearbyPeerDto {
+    NearbyPeerDto {
         device_id: id.into(),
         name: name.into(),
         nickname: None,
         kind: DeviceKind::Unknown,
         ble_address: id.into(),
         rssi,
+    }
+}
+
+#[test]
+fn pinned_peer_gets_a_fresh_ttl_when_released() {
+    let registry = Arc::new(PeerRegistry::default());
+    let peer = report("a", "Laptop", -40);
+    upsert_tracked_peer(&mut registry.peers.lock().unwrap(), peer);
+    let pin = registry.pin("a").unwrap();
+    let now = Instant::now();
+    registry
+        .peers
+        .lock()
+        .unwrap()
+        .get_mut("a")
+        .unwrap()
+        .last_seen = now - PEER_TTL - Duration::from_secs(1);
+    assert!(!registry.expire(now));
+    drop(pin);
+    assert!(!registry.expire(Instant::now()));
+    assert!(registry.expire(Instant::now() + PEER_TTL + Duration::from_secs(1)));
+    assert!(registry.snapshot().is_empty());
+}
+
+#[test]
+fn scan_updates_preserve_pins_until_the_last_guard_drops() {
+    let registry = Arc::new(PeerRegistry::default());
+    let update = |rssi| {
+        upsert_tracked_peer(
+            &mut registry.peers.lock().unwrap(),
+            report("a", "Laptop", rssi),
+        );
     };
+    update(-40);
+    let first = registry.pin("a").unwrap();
+    let second = registry.pin("a").unwrap();
+    update(-60);
+    drop(first);
+    let later = Instant::now() + PEER_TTL + Duration::from_secs(1);
+    assert!(!registry.expire(later));
+    drop(second);
+    assert!(registry.expire(later));
+}
+
+#[test]
+fn peer_order_survives_signal_changes_and_address_rotation() {
+    let mut peers = HashMap::new();
     upsert_tracked_peer(&mut peers, report("a", "Laptop", -40));
     upsert_tracked_peer(&mut peers, report("b", "Desktop", -60));
     upsert_tracked_peer(&mut peers, report("a", "Laptop", -80));
@@ -71,13 +163,12 @@ fn is_placeholder_name(name: &str) -> bool {
 }
 
 /// Merges scan updates and deduplicates named peers that rotate their addresses.
-pub(crate) fn upsert_tracked_peer(
-    map: &mut HashMap<String, TrackedPeer>,
-    mut incoming: NearbyPeerDto,
-) {
+fn upsert_tracked_peer(map: &mut HashMap<String, TrackedPeer>, mut incoming: NearbyPeerDto) {
     let target_key = incoming.device_id.clone();
     let now = Instant::now();
-    let mut first_seen = map.get(&target_key).map_or(now, |t| t.first_seen);
+    let (mut first_seen, pins) = map
+        .get(&target_key)
+        .map_or((now, 0), |t| (t.first_seen, t.pins));
 
     // A later scan update can carry the system name without the nickname.
     if incoming.kind == DeviceKind::Unknown
@@ -113,27 +204,7 @@ pub(crate) fn upsert_tracked_peer(
             peer: incoming,
             first_seen,
             last_seen: now,
+            pins,
         },
     );
-}
-
-pub(crate) async fn sweep_expired(app: AppHandle, state: Arc<NearbyState>) {
-    let mut interval = tokio::time::interval(PEER_SWEEP_INTERVAL);
-    loop {
-        interval.tick().await;
-        let active_peer = state.active_outbound_peer.lock().unwrap().clone();
-        let changed = {
-            let mut map = state.peers.lock().unwrap();
-            let before = map.len();
-            let now = Instant::now();
-            map.retain(|key, tracked| {
-                active_peer.as_ref() == Some(key)
-                    || now.duration_since(tracked.last_seen) <= PEER_TTL
-            });
-            map.len() != before
-        };
-        if changed {
-            let _ = app.emit(EVENT_PEERS_UPDATED, state.snapshot_peers());
-        }
-    }
 }

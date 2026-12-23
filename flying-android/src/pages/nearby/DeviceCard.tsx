@@ -18,30 +18,16 @@ function TransferStatus({ transfer }: { transfer: NearbyTransfer }) {
     error: "Transfer failed",
   };
 
-  const channelLabel = transfer.channel === "hotspot" ? "Hotspot Direct" : null;
-
   return (
     <Stack spacing={0.5} role="status">
-      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-        <Typography
-          variant="body2"
-          color={transfer.status === "error" ? "error" : "text.secondary"}
-        >
-          {labels[transfer.status]}
-          {transfer.status === "transferring" && ` ${transfer.progress ?? 0}%`}
-          {transfer.status === "error" &&
-            transfer.message &&
-            `: ${transfer.message}`}
-        </Typography>
-        {channelLabel && (
-          <Chip
-            label={channelLabel}
-            size="small"
-            color="primary"
-            variant="outlined"
-          />
-        )}
-      </Stack>
+      <Typography
+        variant="body2"
+        color={transfer.status === "error" ? "error" : "text.secondary"}
+      >
+        {labels[transfer.status]}
+        {transfer.status === "transferring" && ` ${transfer.progress ?? 0}%`}
+        {transfer.status === "error" && transfer.message && `: ${transfer.message}`}
+      </Typography>
       {transfer.status === "connecting" && <LinearProgress />}
       {transfer.status === "transferring" && (
         <LinearProgress

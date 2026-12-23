@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   Alert,
   Button,
-  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -20,7 +19,6 @@ interface Transfer {
   fileName: string;
   status: "connecting" | "transferring" | "completed" | "rejected" | "error";
   progress: number | null;
-  channel: string | null;
   message: string | null;
 }
 
@@ -47,7 +45,7 @@ export default function NearbyDialog() {
 
   if (!transfer) return null;
 
-  const { senderName, fileName, status, progress, channel, message } = transfer;
+  const { senderName, fileName, status, progress, message } = transfer;
   const finished = status === "completed" || status === "error";
   const close = () => setTransfer(null);
 
@@ -56,14 +54,9 @@ export default function NearbyDialog() {
       <DialogTitle>Incoming Transfer</DialogTitle>
       <DialogContent>
         <Stack spacing={1.5} sx={{ pt: 0.5 }}>
-          <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-            <Typography variant="body2" color="text.secondary">
-              From <strong>{senderName}</strong>
-            </Typography>
-            {channel === "hotspot" && (
-              <Chip label="Hotspot Direct" size="small" color="primary" />
-            )}
-          </Stack>
+          <Typography variant="body2" color="text.secondary">
+            From <strong>{senderName}</strong>
+          </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
             <FileIcon color="primary" />
             <Typography variant="subtitle1" noWrap title={fileName}>

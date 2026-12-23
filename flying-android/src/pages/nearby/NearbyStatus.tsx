@@ -128,7 +128,7 @@ export default function NearbyStatus({ isAndroid, status: serviceState, starting
 
       {serviceState && !serviceState.running && (
         <Alert
-          severity={serviceState.error ? "warning" : "info"}
+          severity="info"
           action={
             <Button
               color="inherit"
@@ -152,9 +152,7 @@ export default function NearbyStatus({ isAndroid, status: serviceState, starting
               ? isAndroid
                 ? "Tap Enable to turn on Bluetooth and start Nearby discovery."
                 : "Please turn on Bluetooth, then click Enable."
-              : serviceState.error
-                ? serviceState.error
-                : "Nearby discovery is currently paused."}
+              : "Nearby discovery is currently paused."}
         </Alert>
       )}
 
