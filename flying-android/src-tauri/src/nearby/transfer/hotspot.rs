@@ -18,12 +18,12 @@ const GATEWAY_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WifiRoles {
+pub struct WifiCapabilities {
     host: bool,
     join: bool,
 }
 
-impl WifiRoles {
+impl WifiCapabilities {
     pub async fn prepare(app: &AppHandle) -> Result<Self, String> {
         timeout(PREPARE_TIMEOUT, async {
             let wifi = app.wifi();
@@ -70,9 +70,9 @@ pub(super) enum Host {
 
 pub(super) fn select_host(
     receiver_os: &str,
-    receiver: WifiRoles,
+    receiver: WifiCapabilities,
     sender_os: &str,
-    sender: WifiRoles,
+    sender: WifiCapabilities,
 ) -> Result<Host, String> {
     let receiver_rank = priority(receiver_os);
     let sender_rank = priority(sender_os);

@@ -6,7 +6,7 @@ use super::{
     coordinator::BleCoordinator,
     events::{EVENT_AVAILABILITY_CHANGED, EVENT_PEERS_UPDATED, EVENT_STOPPED},
     state::{ConfigChange, NearbyConfig},
-    transfer::Negotiation,
+    transfer,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -226,8 +226,7 @@ async fn serve(app: &AppHandle, state: &NearbyState, advertiser: &mut Advertiser
                 continue;
             }
         };
-        let result =
-            Negotiation::receive(app, &state.ble, state.discovery.subscribe(), &mut session).await;
+        let result = transfer::receive_from_peer(app, state, &mut session).await;
         let _ = session.close().await;
         match result {
             Ok(Some(transfer)) => {

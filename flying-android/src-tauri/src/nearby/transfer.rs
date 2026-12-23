@@ -5,10 +5,9 @@ mod negotiation;
 mod protocol;
 
 pub(super) use hotspot::HotspotCredentials;
-pub(super) use negotiation::{Negotiation, send_to_peer};
 pub(super) use protocol::TransferRequest;
 
-use super::{NearbyState, ble::BtpSession, coordinator::BleCoordinator, events::TransferReporter};
+use super::{NearbyState, ble::BtpSession, events::TransferReporter};
 #[cfg(target_os = "android")]
 use super::{overlay_granted, service::NearbyService};
 use crypto::{
@@ -16,19 +15,23 @@ use crypto::{
     encrypt_hotspot_credentials, generate_x25519_keypair,
 };
 use dialog::confirm_incoming_transfer;
-use flying::metadata::Metadata;
-#[cfg(target_os = "android")]
-use flying::metadata::Type;
-use hotspot::{Endpoint, HOST_TIMEOUT, Host, PREPARE_TIMEOUT, WifiRoles, select_host};
+use flying::metadata::{Metadata, Type};
+use hotspot::{Endpoint, HOST_TIMEOUT, Host, PREPARE_TIMEOUT, WifiCapabilities, select_host};
+use negotiation::Negotiation;
 use protocol::SignalMessage;
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::AppHandle;
 #[cfg(target_os = "android")]
 use tauri::Manager;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
+use tauri_plugin_os::platform;
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::{OwnedMutexGuard, mpsc, watch};
+use uuid::Uuid;
+
+const INCOMING_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 
 enum Direction {
     Send { file_uri: String },
@@ -38,6 +41,158 @@ enum Direction {
 struct WifiLink {
     endpoint: Endpoint,
     password: String,
+}
+
+pub(super) async fn send_to_peer(
+    app: AppHandle,
+    state: &NearbyState,
+    ble_address: String,
+    file_uri: String,
+) -> Result<String, String> {
+    if !state.discovery.is_running() {
+        return Err("Nearby discovery is not running".into());
+    }
+    let permit = state
+        .ble
+        .try_acquire_transfer()
+        .await
+        .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
+    if !state.peers.lock().unwrap().contains(&ble_address) {
+        return Err("Nearby peer not found".into());
+    }
+    let meta = get_file_metadata(&app, &file_uri).await?;
+    let is_folder = meta.transfer_type == Type::Folder;
+    let request_id = Uuid::new_v4();
+    let request = TransferRequest {
+        request_id,
+        sender_name: state.discovery.config().device_name,
+        sender_os: platform().into(),
+        file_name: meta.relative_path,
+        total_size: if is_folder { 0 } else { meta.size },
+        is_folder,
+    };
+    let reporter = TransferReporter::sending(app.clone(), request_id, ble_address.clone());
+    let running = state.discovery.subscribe();
+    tauri::async_runtime::spawn(async move {
+        let negotiation = Negotiation {
+            app: &app,
+            request: &request,
+            reporter: &reporter,
+        };
+        match negotiate_send(negotiation, running, &ble_address).await {
+            Ok(Some(link)) => {
+                let direction = Direction::Send { file_uri };
+                Transfer::new(app, reporter, link, direction, permit)
+                    .run()
+                    .await;
+            }
+            Ok(None) => (),
+            Err(error) => {
+                reporter.failed(&error);
+                tracing::warn!("Nearby send negotiation failed: {error}");
+            }
+        }
+    });
+    Ok(request_id.to_string())
+}
+
+async fn negotiate_send(
+    negotiation: Negotiation<'_>,
+    mut running: watch::Receiver<bool>,
+    address: &str,
+) -> Result<Option<WifiLink>, String> {
+    let Negotiation { app, reporter, .. } = negotiation;
+    reporter.connecting("Checking Wi-Fi access…");
+    if !*running.borrow() {
+        return Err("Nearby discovery stopped".into());
+    }
+    let wifi = WifiCapabilities::prepare(app).await?;
+    reporter.connecting("Connecting to device…");
+    let exchange = async {
+        let mut session = BtpSession::connect(app, address).await?;
+        reporter.connecting("Sending transfer request…");
+        let result = negotiation.offer(&mut session, wifi).await;
+        if let Err(error) = session.close().await {
+            tracing::warn!("Failed to close Nearby BLE connection: {error}");
+        }
+        result
+    };
+    tokio::select! {
+        biased;
+        _ = running.changed() => Err("Nearby discovery stopped".into()),
+        result = exchange => result,
+    }
+}
+
+// Discovery shutdown can cancel negotiation while the UI is still waiting.
+struct PendingReceive<'a>(Option<&'a TransferReporter>);
+
+impl Drop for PendingReceive<'_> {
+    fn drop(&mut self) {
+        if let Some(reporter) = self.0 {
+            reporter.rejected(None);
+        }
+    }
+}
+
+pub(super) async fn receive_from_peer(
+    app: &AppHandle,
+    state: &NearbyState,
+    session: &mut BtpSession<'_>,
+) -> Result<Option<Transfer>, String> {
+    let (request, wifi, public_key) = Negotiation::read_offer(session).await?;
+    if !state.discovery.is_running() {
+        return Ok(None);
+    }
+    let Some(permit) = state.ble.try_acquire_transfer().await else {
+        Negotiation::decline(session, Some("Another Nearby transfer is in progress")).await;
+        return Ok(None);
+    };
+    let reporter = TransferReporter::receiving(app.clone(), &request);
+    let result = {
+        let mut pending = PendingReceive(Some(&reporter));
+        let result = async {
+            reporter.waiting();
+            let confirmation = tokio::time::timeout(
+                INCOMING_CONFIRM_TIMEOUT,
+                confirm_incoming_transfer(app, &request),
+            );
+            let accepted = session.wait(confirmation).await?.unwrap_or(false);
+            if !accepted || !state.discovery.is_running() {
+                Negotiation::decline(session, None).await;
+                reporter.rejected(None);
+                return Ok(None);
+            }
+            reporter.connecting("Checking Wi-Fi access…");
+            let output_dir = match crate::utils::get_default_folder(app.clone()) {
+                Ok(path) => PathBuf::from(path),
+                Err(error) => {
+                    Negotiation::setup_failed(session).await;
+                    return Err(error);
+                }
+            };
+            let negotiation = Negotiation {
+                app,
+                request: &request,
+                reporter: &reporter,
+            };
+            let link = negotiation.accept(session, wifi, &public_key).await?;
+            Ok(Some((link, output_dir)))
+        }
+        .await;
+        pending.0 = None;
+        result
+    };
+    let accepted = result.inspect_err(|error| reporter.failed(error))?;
+    Ok(accepted.map(|(link, output_dir)| {
+        Transfer::new(
+            app.clone(),
+            reporter,
+            link,
+            Direction::Receive { output_dir },
+            permit,
+        )
+    }))
 }
 
 pub(super) struct Transfer {

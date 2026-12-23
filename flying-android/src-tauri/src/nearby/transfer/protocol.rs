@@ -1,4 +1,4 @@
-use super::WifiRoles;
+use super::WifiCapabilities;
 use humansize::{BINARY, format_size};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ pub(super) enum SignalMessage {
         request_id: [u8; 16],
         sender_name: String,
         sender_os: String,
-        wifi: WifiRoles,
+        wifi: WifiCapabilities,
         file_name: String,
         total_size: u64,
         is_folder: bool,
