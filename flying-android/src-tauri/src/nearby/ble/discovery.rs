@@ -1,30 +1,33 @@
+use super::{BtpSession, PeerRegistry, SERVICE, peripheral_options};
 #[cfg(target_os = "android")]
-use super::service::NearbyService;
-use super::{
-    NearbyState, ble, btp,
+use crate::nearby::service::NearbyService;
+use crate::nearby::{
+    NearbyState,
     coordinator::BleCoordinator,
-    events::{EVENT_AVAILABILITY_CHANGED, EVENT_STOPPED},
-    negotiation::Negotiation,
+    events::{EVENT_AVAILABILITY_CHANGED, EVENT_PEERS_UPDATED, EVENT_STOPPED},
     state::{ConfigChange, NearbyConfig},
+    transfer::Negotiation,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_ble::{BleExt, BlePeripheral, PermissionState};
 use tokio::sync::{Mutex, oneshot, watch};
+use tokio::time::{Instant, interval_at};
 use tracing::{info, warn};
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
+const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
-pub(super) struct DiscoveryManager {
+pub struct DiscoveryManager {
     current: Mutex<Option<DiscoveryLease>>,
     config: watch::Sender<NearbyConfig>,
     running: watch::Sender<bool>,
 }
 
 impl DiscoveryManager {
-    pub(super) fn new(config: NearbyConfig) -> Self {
+    pub fn new(config: NearbyConfig) -> Self {
         Self {
             current: Mutex::new(None),
             config: watch::channel(config).0,
@@ -32,19 +35,19 @@ impl DiscoveryManager {
         }
     }
 
-    pub(super) fn config(&self) -> NearbyConfig {
+    pub fn config(&self) -> NearbyConfig {
         self.config.borrow().clone()
     }
 
-    pub(super) fn is_running(&self) -> bool {
+    pub fn is_running(&self) -> bool {
         *self.running.borrow()
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.running.subscribe()
     }
 
-    pub(super) async fn set_enabled(
+    pub async fn set_enabled(
         &self,
         app: &AppHandle,
         enabled: bool,
@@ -56,7 +59,7 @@ impl DiscoveryManager {
         .await
     }
 
-    pub(super) async fn update_config(
+    pub async fn update_config(
         &self,
         app: &AppHandle,
         name: Option<String>,
@@ -157,12 +160,12 @@ impl DiscoveryManager {
         if !caps.enabled {
             return Err("Bluetooth is turned off".into());
         }
-        ble.start_peripheral(ble::peripheral_options(device_name))
+        ble.start_peripheral(peripheral_options(device_name))
             .await
             .map_err(|e| e.to_string())
     }
 
-    pub(super) async fn watch_recovery(&self, app: &AppHandle, coordinator: &BleCoordinator) {
+    pub async fn watch_recovery(&self, app: &AppHandle, coordinator: &BleCoordinator) {
         let mut running = self.subscribe();
         let mut config = self.config.subscribe();
         while running.wait_for(|running| !*running).await.is_ok() {
@@ -230,7 +233,7 @@ impl Discovery {
             tokio::select! {
                 _ = stopped => (),
                 _ = serve(&app, &state, &mut server) => (),
-                _ = state.peers.sweep_expired(&app) => (),
+
             }
             state.discovery.running.send_replace(false);
             #[cfg(target_os = "android")]
@@ -238,15 +241,20 @@ impl Discovery {
             server.stop().await.map_err(|e| e.to_string())
         });
 
-        state.peers.clear(&app);
+        state.peers.clear();
+        emit_peers(&app, &state.peers);
         let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
         scan.and(shutdown)
     }
 }
 
+fn emit_peers(app: &AppHandle, peers: &PeerRegistry) {
+    let _ = app.emit(EVENT_PEERS_UPDATED, peers.snapshot());
+}
+
 async fn serve(app: &AppHandle, state: &NearbyState, server: &mut BlePeripheral) {
     loop {
-        let mut session = match btp::Session::accept(server).await {
+        let mut session = match BtpSession::accept(server).await {
             Ok(Some(session)) => session,
             Ok(None) => break,
             Err(error) => {
@@ -279,6 +287,9 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
         return Ok(());
     }
     let mut visible = app.state::<ScanVisibility>().0.subscribe();
+    // Only time spent actively scanning counts towards a peer's TTL.
+    let mut scanned = Duration::ZERO;
+    let mut next_sweep = PEER_SWEEP_INTERVAL;
     loop {
         let (active, transfer_started) = tokio::select! {
             biased;
@@ -292,19 +303,34 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
         if !*visible.borrow() {
             continue;
         }
-        match app.ble().start_scan(&[ble::SERVICE]).await {
+        match app.ble().start_scan(&[SERVICE]).await {
             Ok(mut scan) => {
-                let exit = tokio::select! {
-                    biased;
-                    _ = running.changed() => ScanExit::Stopped,
-                    _ = transfer_started => ScanExit::Paused,
-                    _ = visible.wait_for(|visible| !*visible) => ScanExit::Paused,
-                    _ = async {
-                        while let Some(report) = scan.recv().await {
-                            state.peers.track(app, report.into());
+                let started = Instant::now();
+                let mut sweep = interval_at(
+                    started + next_sweep.saturating_sub(scanned),
+                    PEER_SWEEP_INTERVAL,
+                );
+                tokio::pin!(transfer_started);
+                let exit = loop {
+                    tokio::select! {
+                        biased;
+                        _ = running.changed() => break ScanExit::Stopped,
+                        _ = &mut transfer_started => break ScanExit::Paused,
+                        _ = visible.wait_for(|visible| !*visible) => break ScanExit::Paused,
+                        _ = sweep.tick() => {
+                            next_sweep += PEER_SWEEP_INTERVAL;
+                            if state.peers.expire(scanned + started.elapsed()) {
+                                emit_peers(app, &state.peers);
+                            }
                         }
-                    } => ScanExit::Ended,
+                        report = scan.recv() => {
+                            let Some(report) = report else { break ScanExit::Ended };
+                            state.peers.track(report.into(), scanned + started.elapsed());
+                            emit_peers(app, &state.peers);
+                        }
+                    }
                 };
+                scanned += started.elapsed();
                 match (exit, scan.stop().await) {
                     (ScanExit::Stopped, result) => return result.map_err(|e| e.to_string()),
                     (ScanExit::Paused, Ok(())) => continue,
@@ -333,13 +359,13 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
 pub(crate) struct ScanVisibility(watch::Sender<bool>);
 
 impl ScanVisibility {
-    pub(super) fn set(&self, visible: bool) {
+    pub fn set(&self, visible: bool) {
         self.0
             .send_if_modified(|current| std::mem::replace(current, visible) != visible);
     }
 
     #[cfg(desktop)]
-    pub(super) async fn watch_windows(&self, app: &AppHandle, mut running: watch::Receiver<bool>) {
+    pub async fn watch_windows(&self, app: &AppHandle, mut running: watch::Receiver<bool>) {
         while running.wait_for(|running| *running).await.is_ok() {
             while *running.borrow_and_update() {
                 self.set(app.webview_windows().values().any(|window| {

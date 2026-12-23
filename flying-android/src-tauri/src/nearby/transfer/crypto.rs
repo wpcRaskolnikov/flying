@@ -1,4 +1,4 @@
-use crate::nearby::hotspot::HotspotCredentials;
+use super::hotspot::HotspotCredentials;
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::{agreement, hkdf, rand as ring_rand};

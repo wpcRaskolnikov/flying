@@ -1,8 +1,17 @@
+mod btp;
+mod discovery;
+mod peers;
+
+pub(super) use btp::Session as BtpSession;
+pub(super) use discovery::DiscoveryManager;
+pub(crate) use discovery::ScanVisibility;
+pub(super) use peers::PeerRegistry;
+
 use serde::{Deserialize, Serialize};
 use tauri_plugin_ble::{GattProfile, PeripheralOptions, ScanResult};
 use uuid::{Uuid, uuid};
 
-pub(super) const SERVICE: Uuid = uuid!("f2000001-466c-7969-6e67-41697244726f");
+const SERVICE: Uuid = uuid!("f2000001-466c-7969-6e67-41697244726f");
 const WRITE: Uuid = uuid!("f2000002-466c-7969-6e67-41697244726f");
 const INDICATE: Uuid = uuid!("f2000003-466c-7969-6e67-41697244726f");
 
@@ -19,11 +28,11 @@ pub struct NearbyPeer {
     pub rssi: i16,
 }
 
-pub(super) fn profile() -> GattProfile {
+fn profile() -> GattProfile {
     GattProfile::new(SERVICE, WRITE, INDICATE)
 }
 
-pub(super) fn peripheral_options(device_name: &str) -> PeripheralOptions {
+fn peripheral_options(device_name: &str) -> PeripheralOptions {
     debug_assert!(device_name.len() <= NICKNAME_BYTES);
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

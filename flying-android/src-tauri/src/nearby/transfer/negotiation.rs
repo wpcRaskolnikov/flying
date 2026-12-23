@@ -1,15 +1,18 @@
 use super::{
-    NearbyState, btp,
+    Direction, Transfer, WifiLink,
     crypto::{
         DerivedSecrets, decrypt_hotspot_credentials, derive_session_secrets,
         encrypt_hotspot_credentials, generate_x25519_keypair,
     },
     dialog::confirm_incoming_transfer,
-    events::TransferReporter,
+    get_file_metadata,
     hotspot::{self, Endpoint, Host, WifiRoles},
-    peers::PinnedPeer,
     protocol::{SignalMessage, TransferRequest},
-    transfer::{Direction, Transfer, WifiLink, get_file_metadata},
+};
+use crate::nearby::{
+    NearbyState,
+    ble::{BtpSession, DiscoveryManager},
+    events::TransferReporter,
 };
 use flying::metadata::Type;
 use std::path::PathBuf;
@@ -27,7 +30,7 @@ const DECISION_TIMEOUT: Duration = INCOMING_CONFIRM_TIMEOUT
     .saturating_add(hotspot::PREPARE_TIMEOUT)
     .saturating_add(HOTSPOT_READY_WAIT_TIMEOUT);
 
-pub(super) struct Negotiation {
+pub struct Negotiation {
     app: AppHandle,
     request: TransferRequest,
     reporter: TransferReporter,
@@ -52,7 +55,7 @@ impl Drop for PendingReceive<'_> {
     }
 }
 
-pub(super) async fn send_to_peer(
+pub async fn send_to_peer(
     app: AppHandle,
     state: &NearbyState,
     ble_address: String,
@@ -66,10 +69,9 @@ pub(super) async fn send_to_peer(
         .try_acquire_transfer()
         .await
         .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
-    let peer = state
-        .peers
-        .pin(&ble_address)
-        .ok_or_else(|| "Nearby peer not found".to_string())?;
+    if !state.peers.contains(&ble_address) {
+        return Err("Nearby peer not found".into());
+    }
     let meta = get_file_metadata(&app, &file_uri).await?;
     let is_folder = meta.transfer_type == Type::Folder;
     let request = TransferRequest {
@@ -81,7 +83,7 @@ pub(super) async fn send_to_peer(
         is_folder,
     };
     let request_id = request.request_id;
-    let reporter = TransferReporter::sending(app.clone(), request_id, ble_address);
+    let reporter = TransferReporter::sending(app.clone(), request_id, ble_address.clone());
     let negotiation = Negotiation {
         app,
         request,
@@ -90,7 +92,7 @@ pub(super) async fn send_to_peer(
     };
     let running = state.discovery.subscribe();
     tauri::async_runtime::spawn(async move {
-        match negotiation.send(running, peer, file_uri).await {
+        match negotiation.send(running, &ble_address, file_uri).await {
             Ok(Some(transfer)) => transfer.run().await,
             Ok(None) => (),
             Err(error) => tracing::warn!("Nearby send negotiation failed: {error}"),
@@ -103,22 +105,14 @@ impl Negotiation {
     async fn send(
         self,
         running: watch::Receiver<bool>,
-        peer: PinnedPeer,
+        ble_address: &str,
         file_uri: String,
     ) -> Result<Option<Transfer>, String> {
         let link = self
-            .exchange(running, &peer.ble_address)
+            .exchange(running, ble_address)
             .await
             .inspect_err(|error| self.reporter.failed(error))?;
-        Ok(link.map(|link| {
-            self.ready(
-                link,
-                Direction::Send {
-                    file_uri,
-                    _peer: peer,
-                },
-            )
-        }))
+        Ok(link.map(|link| self.ready(link, Direction::Send { file_uri })))
     }
 
     fn ready(self, link: WifiLink, direction: Direction) -> Transfer {
@@ -137,7 +131,7 @@ impl Negotiation {
         let wifi = WifiRoles::prepare(&self.app).await?;
         self.reporter.connecting("Connecting to device…");
         let exchange = async {
-            let mut session = btp::Session::connect(&self.app, address).await?;
+            let mut session = BtpSession::connect(&self.app, address).await?;
             self.reporter.connecting("Sending transfer request…");
             let result = self.offer(&mut session, wifi).await;
             if let Err(error) = session.close().await {
@@ -154,7 +148,7 @@ impl Negotiation {
 
     async fn offer(
         &self,
-        session: &mut btp::Session<'_>,
+        session: &mut BtpSession<'_>,
         wifi: WifiRoles,
     ) -> Result<Option<WifiLink>, String> {
         let req = &self.request;
@@ -169,9 +163,9 @@ impl Negotiation {
             is_folder: req.is_folder,
             x25519_pubkey: public,
         };
-        session.send(&offer).await?;
+        send_signal(session, &offer).await?;
         self.reporter.waiting();
-        let response = tokio::time::timeout(DECISION_TIMEOUT, session.recv())
+        let response = tokio::time::timeout(DECISION_TIMEOUT, recv_signal(session))
             .await
             .map_err(|_| "Timed out waiting for transfer decision".to_string())??;
         let SignalMessage::TransferDecision {
@@ -214,10 +208,10 @@ impl Negotiation {
         }))
     }
 
-    pub(super) async fn receive(
+    pub async fn receive(
         app: &AppHandle,
         state: &NearbyState,
-        session: &mut btp::Session<'_>,
+        session: &mut BtpSession<'_>,
     ) -> Result<Option<Transfer>, String> {
         let SignalMessage::TransferOffer {
             request_id,
@@ -228,7 +222,7 @@ impl Negotiation {
             total_size,
             is_folder,
             x25519_pubkey,
-        } = session.recv().await?
+        } = recv_signal(session).await?
         else {
             return Err("Expected a transfer offer".into());
         };
@@ -269,8 +263,8 @@ impl Negotiation {
 
     async fn respond_to_offer(
         &self,
-        discovery: &super::discovery::DiscoveryManager,
-        session: &mut btp::Session<'_>,
+        discovery: &DiscoveryManager,
+        session: &mut BtpSession<'_>,
         sender_wifi: WifiRoles,
         public_key: &[u8; 32],
     ) -> Result<Option<(WifiLink, PathBuf)>, String> {
@@ -300,7 +294,7 @@ impl Negotiation {
                 return Err(error);
             }
         };
-        session.send(&setup.decision).await?;
+        send_signal(session, &setup.decision).await?;
         let endpoint = match setup.endpoint {
             Some(host) => host,
             None => {
@@ -352,10 +346,10 @@ impl Negotiation {
         })
     }
 
-    async fn wait_for_sender(&self, session: &mut btp::Session<'_>) -> Result<Vec<u8>, String> {
+    async fn wait_for_sender(&self, session: &mut BtpSession<'_>) -> Result<Vec<u8>, String> {
         self.reporter
             .connecting("Waiting for sender's temporary hotspot…");
-        let signal = tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, session.recv())
+        let signal = tokio::time::timeout(HOTSPOT_READY_WAIT_TIMEOUT, recv_signal(session))
             .await
             .map_err(|_| "Timed out waiting for sender hotspot credentials".to_string())??;
         let result = match signal {
@@ -363,7 +357,7 @@ impl Negotiation {
             SignalMessage::HotspotFailed => Err("Sender could not start the hotspot".into()),
             _ => return Err("Expected hotspot status".into()),
         };
-        session.send(&SignalMessage::HotspotReceived).await?;
+        send_signal(session, &SignalMessage::HotspotReceived).await?;
         result
     }
 
@@ -376,19 +370,27 @@ impl Negotiation {
     }
 }
 
+async fn send_signal(session: &mut BtpSession<'_>, message: &SignalMessage) -> Result<(), String> {
+    session.send(&message.encode()?).await
+}
+
+async fn recv_signal(session: &mut BtpSession<'_>) -> Result<SignalMessage, String> {
+    SignalMessage::decode(&session.recv().await?)
+}
+
 async fn send_hotspot_status(
-    session: &mut btp::Session<'_>,
+    session: &mut BtpSession<'_>,
     message: SignalMessage,
 ) -> Result<(), String> {
-    session.send(&message).await?;
-    match tokio::time::timeout(Duration::from_secs(15), session.recv()).await {
+    send_signal(session, &message).await?;
+    match tokio::time::timeout(Duration::from_secs(15), recv_signal(session)).await {
         Ok(Ok(SignalMessage::HotspotReceived)) => Ok(()),
         Ok(Err(error)) => Err(error),
         _ => Err("Peer did not acknowledge hotspot status".into()),
     }
 }
 
-async fn decline(session: &mut btp::Session<'_>, setup_error: Option<&str>) {
+async fn decline(session: &mut BtpSession<'_>, setup_error: Option<&str>) {
     let decision = SignalMessage::TransferDecision {
         accepted: false,
         sender_hosts: false,
@@ -397,5 +399,5 @@ async fn decline(session: &mut btp::Session<'_>, setup_error: Option<&str>) {
         reason: Some(setup_error.unwrap_or("Declined by receiver").to_string()),
         setup_failed: setup_error.is_some(),
     };
-    let _ = session.send(&decision).await;
+    let _ = send_signal(session, &decision).await;
 }

@@ -1,9 +1,19 @@
+mod crypto;
+mod dialog;
+mod hotspot;
+mod negotiation;
+mod protocol;
+
+pub(super) use negotiation::{Negotiation, send_to_peer};
+pub(super) use protocol::TransferRequest;
+
+use super::events::TransferReporter;
 #[cfg(target_os = "android")]
 use super::service::NearbyService;
-use super::{events::TransferReporter, hotspot::Endpoint, peers::PinnedPeer};
 use flying::metadata::Metadata;
 #[cfg(target_os = "android")]
 use flying::metadata::Type;
+use hotspot::Endpoint;
 use std::path::PathBuf;
 use tauri::AppHandle;
 #[cfg(target_os = "android")]
@@ -13,14 +23,14 @@ use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 
-pub(super) enum Direction {
-    Send { file_uri: String, _peer: PinnedPeer },
+enum Direction {
+    Send { file_uri: String },
     Receive { output_dir: PathBuf },
 }
 
-pub(super) struct WifiLink {
-    pub(super) endpoint: Endpoint,
-    pub(super) password: String,
+struct WifiLink {
+    endpoint: Endpoint,
+    password: String,
 }
 
 pub(super) struct Transfer {
@@ -33,7 +43,7 @@ pub(super) struct Transfer {
 }
 
 impl Transfer {
-    pub(super) fn new(
+    fn new(
         app: AppHandle,
         reporter: TransferReporter,
         link: WifiLink,
@@ -96,7 +106,7 @@ impl Direction {
                         .await
                         .map_err(|e| format!("Receive failed: {e}"))
                 }
-                Self::Send { file_uri, .. } => {
+                Self::Send { file_uri } => {
                     #[cfg(target_os = "android")]
                     let result = {
                         let uri = FsUri::from_json_str(file_uri)
@@ -140,7 +150,7 @@ impl Direction {
 }
 
 #[cfg(target_os = "android")]
-pub(super) async fn get_file_metadata(app: &AppHandle, file_uri: &str) -> Result<Metadata, String> {
+async fn get_file_metadata(app: &AppHandle, file_uri: &str) -> Result<Metadata, String> {
     let uri =
         FsUri::from_json_str(file_uri).map_err(|e| format!("Invalid Android file URI: {e}"))?;
     let api = app.android_fs_async();
@@ -164,10 +174,7 @@ pub(super) async fn get_file_metadata(app: &AppHandle, file_uri: &str) -> Result
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) async fn get_file_metadata(
-    _app: &AppHandle,
-    file_uri: &str,
-) -> Result<Metadata, String> {
+async fn get_file_metadata(_app: &AppHandle, file_uri: &str) -> Result<Metadata, String> {
     Metadata::from_path(std::path::Path::new(file_uri), None)
         .await
         .map_err(|e| format!("Failed to read file metadata: {e}"))

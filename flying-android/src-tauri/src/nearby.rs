@@ -1,21 +1,13 @@
 mod ble;
-mod btp;
 mod coordinator;
-mod crypto;
-mod dialog;
-mod discovery;
 mod events;
-mod hotspot;
-mod negotiation;
-mod peers;
-mod protocol;
 #[cfg(target_os = "android")]
 mod service;
 mod state;
 mod transfer;
 
 pub use ble::NearbyPeer;
-pub(crate) use discovery::ScanVisibility;
+pub(crate) use ble::ScanVisibility;
 #[cfg(target_os = "android")]
 pub(super) use service::init as init_service;
 pub use state::{NearbyServiceState, NearbyState};
@@ -124,5 +116,5 @@ pub async fn nearby_send_to_peer(
     ble_address: String,
     file_uri: String,
 ) -> Result<String, String> {
-    negotiation::send_to_peer(app, &state, ble_address, file_uri).await
+    transfer::send_to_peer(app, &state, ble_address, file_uri).await
 }

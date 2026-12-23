@@ -1,7 +1,4 @@
-use super::{
-    ble,
-    protocol::{SignalMessage, decode_signal, encode_signal},
-};
+use super::profile;
 use rs_matter_transport::network::{BtAddr, MAX_RX_PACKET_SIZE, btp::Btp};
 use std::time::Duration;
 use tauri::AppHandle;
@@ -71,20 +68,17 @@ impl Gatt<'_> {
     }
 }
 
-pub(super) struct Session<'a> {
+pub struct Session<'a> {
     gatt: Gatt<'a>,
     btp: Btp,
 }
 
 impl Session<'static> {
-    pub(super) async fn connect(app: &AppHandle, address: &str) -> Result<Self, String> {
-        let link = timeout(
-            GATT_CONNECT_TIMEOUT,
-            app.ble().connect(address, ble::profile()),
-        )
-        .await
-        .map_err(|_| "BLE connection timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+    pub async fn connect(app: &AppHandle, address: &str) -> Result<Self, String> {
+        let link = timeout(GATT_CONNECT_TIMEOUT, app.ble().connect(address, profile()))
+            .await
+            .map_err(|_| "BLE connection timed out".to_string())?
+            .map_err(|e| e.to_string())?;
         let mut session = Self::new(Gatt::Client(link));
         if let Err(error) = session.handshake(BTP_TIMEOUT).await {
             let _ = session.close().await;
@@ -128,34 +122,31 @@ impl<'a> Session<'a> {
         .map_err(|_| "BTP handshake timed out".to_string())?
     }
 
-    pub(super) async fn send(&mut self, msg: &SignalMessage) -> Result<(), String> {
-        let bytes = encode_signal(msg)?;
-        self.btp
-            .send(&bytes, PEER)
-            .await
-            .map_err(|e| e.to_string())?;
+    pub async fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        self.btp.send(data, PEER).await.map_err(|e| e.to_string())?;
         while !self.send_pending().await? {
             self.gatt.pump(&self.btp).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn recv(&mut self) -> Result<SignalMessage, String> {
-        let mut message = [0; MAX_RX_PACKET_SIZE];
+    pub async fn recv(&mut self) -> Result<Vec<u8>, String> {
+        let mut message = vec![0; MAX_RX_PACKET_SIZE];
         loop {
             self.send_pending().await?;
             tokio::select! {
                 biased;
                 result = self.btp.recv(&mut message) => {
                     let (len, _) = result.map_err(|e| e.to_string())?;
-                    return decode_signal(&message[..len]);
+                    message.truncate(len);
+                    return Ok(message);
                 }
                 event = self.gatt.pump(&self.btp) => event?,
             }
         }
     }
 
-    pub(super) async fn wait<F: Future>(&mut self, future: F) -> Result<F::Output, String> {
+    pub async fn wait<F: Future>(&mut self, future: F) -> Result<F::Output, String> {
         tokio::pin!(future);
         loop {
             self.send_pending().await?;
@@ -167,7 +158,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    pub(super) async fn close(self) -> Result<(), String> {
+    pub async fn close(self) -> Result<(), String> {
         if let Gatt::Client(link) = self.gatt {
             link.stop().await.map_err(|e| e.to_string())?;
         }

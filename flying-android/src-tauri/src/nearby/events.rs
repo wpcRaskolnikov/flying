@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 use super::service::NearbyService;
+use super::transfer::TransferRequest;
 use serde::Serialize;
 #[cfg(target_os = "android")]
 use tauri::Manager;
@@ -63,7 +64,7 @@ impl TransferReporter {
         }
     }
 
-    pub(super) fn receiving(app: AppHandle, request: &super::protocol::TransferRequest) -> Self {
+    pub(super) fn receiving(app: AppHandle, request: &TransferRequest) -> Self {
         Self {
             app,
             #[cfg(target_os = "android")]
