@@ -1,22 +1,25 @@
 mod crypto;
 mod dialog;
 mod hotspot;
+mod lan;
 mod negotiation;
 mod protocol;
 
 pub(super) use hotspot::HotspotCredentials;
+pub(super) use lan::LanCredentials;
 pub(super) use protocol::TransferRequest;
 
 use super::{NearbyState, ble::BtpSession, events::TransferReporter};
 #[cfg(target_os = "android")]
 use super::{overlay_granted, service::NearbyService};
 use crypto::{
-    DerivedSecrets, decrypt_hotspot_credentials, derive_session_secrets,
-    encrypt_hotspot_credentials, generate_x25519_keypair,
+    DerivedSecrets, decrypt_hotspot_credentials, decrypt_lan_credentials, derive_session_secrets,
+    encrypt_hotspot_credentials, encrypt_lan_credentials, generate_x25519_keypair,
 };
 use dialog::confirm_incoming_transfer;
 use flying::metadata::{Metadata, Type};
 use hotspot::{Endpoint, HOST_TIMEOUT, Host, PREPARE_TIMEOUT, WifiCapabilities, select_host};
+use lan::{LAN_PROBE_TIMEOUT, LanListener, has_local_addrs, probe as probe_lan};
 use negotiation::Negotiation;
 use protocol::SignalMessage;
 use std::path::PathBuf;
@@ -102,16 +105,14 @@ async fn negotiate_send(
     address: &str,
 ) -> Result<Option<WifiLink>, String> {
     let Negotiation { app, reporter, .. } = negotiation;
-    reporter.connecting("Checking Wi-Fi access…");
     if !*running.borrow() {
         return Err("Nearby discovery stopped".into());
     }
-    let wifi = WifiCapabilities::prepare(app).await?;
     reporter.connecting("Connecting to device…");
     let exchange = async {
         let mut session = BtpSession::connect(app, address).await?;
         reporter.connecting("Sending transfer request…");
-        let result = negotiation.offer(&mut session, wifi).await;
+        let result = negotiation.offer(&mut session).await;
         if let Err(error) = session.close().await {
             tracing::warn!("Failed to close Nearby BLE connection: {error}");
         }
@@ -140,7 +141,7 @@ pub(super) async fn receive_from_peer(
     state: &NearbyState,
     session: &mut BtpSession<'_>,
 ) -> Result<Option<Transfer>, String> {
-    let (request, wifi, public_key) = Negotiation::read_offer(session).await?;
+    let (request, public_key) = Negotiation::read_offer(session).await?;
     if !state.discovery.is_running() {
         return Ok(None);
     }
@@ -163,7 +164,6 @@ pub(super) async fn receive_from_peer(
                 reporter.rejected(None);
                 return Ok(None);
             }
-            reporter.connecting("Checking Wi-Fi access…");
             let output_dir = match crate::utils::get_default_folder(app.clone()) {
                 Ok(path) => PathBuf::from(path),
                 Err(error) => {
@@ -176,7 +176,7 @@ pub(super) async fn receive_from_peer(
                 request: &request,
                 reporter: &reporter,
             };
-            let link = negotiation.accept(session, wifi, &public_key).await?;
+            let link = negotiation.accept(session, &public_key).await?;
             Ok(Some((link, output_dir)))
         }
         .await;
@@ -223,7 +223,8 @@ impl Transfer {
 
     pub(super) async fn run(self) {
         let WifiLink { endpoint, password } = self.link;
-        self.reporter.connecting(match endpoint {
+        self.reporter.connecting(match &endpoint {
+            Endpoint::Lan(_) => "Connecting over local network…",
             Endpoint::Host(..) => "Waiting for peer to join hotspot…",
             Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
         });

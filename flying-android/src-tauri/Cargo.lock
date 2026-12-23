@@ -1947,6 +1947,7 @@ dependencies = [
  "futures-util",
  "hostname",
  "humansize",
+ "if-addrs 0.15.0",
  "postcard",
  "ring",
  "rs-matter-transport",

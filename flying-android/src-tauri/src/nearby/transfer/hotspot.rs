@@ -94,13 +94,15 @@ pub struct HotspotCredentials {
 }
 
 pub enum Endpoint {
+    Lan(TcpStream),
     Host(WifiHotspot, TcpListener),
     Join(HotspotCredentials),
 }
 
 impl Endpoint {
-    pub async fn host(app: &AppHandle) -> Result<Self, String> {
+    pub async fn host(app: &AppHandle) -> Result<(Self, HotspotCredentials), String> {
         let listener = flying::create_listener(0).map_err(|e| format!("TCP listen failed: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let hotspot = app
             .wifi()
             .start_hotspot(HotspotOptions {
@@ -108,22 +110,18 @@ impl Endpoint {
             })
             .await
             .map_err(|e| format!("Failed to start hotspot: {e}"))?;
-        Ok(Self::Host(hotspot, listener))
-    }
-
-    pub fn credentials(&self) -> Result<HotspotCredentials, String> {
-        match self {
-            Self::Host(hotspot, listener) => Ok(HotspotCredentials {
-                ssid: hotspot.ssid().to_owned(),
-                password: hotspot.password().to_owned(),
-                port: listener.local_addr().map_err(|e| e.to_string())?.port(),
-            }),
-            Self::Join(creds) => Ok(creds.clone()),
-        }
+        let creds = HotspotCredentials {
+            ssid: hotspot.ssid().to_owned(),
+            password: hotspot.password().to_owned(),
+            port,
+        };
+        Ok((Self::Host(hotspot, listener), creds))
     }
 
     pub async fn connect(self, app: &AppHandle) -> Result<(WifiSession, TcpStream), String> {
         let (session, stream) = match self {
+            Self::Lan(stream) => (WifiSession::Lan, Ok(stream)),
+
             Self::Host(hotspot, listener) => {
                 let budget =
                     JOIN_TIMEOUT + GATEWAY_TIMEOUT + CONNECT_TIMEOUT + Duration::from_secs(10);
@@ -168,6 +166,7 @@ impl Endpoint {
 
 #[must_use = "Keep the Wi-Fi session alive until the TCP transfer finishes"]
 pub(super) enum WifiSession {
+    Lan,
     Host(WifiHotspot),
     Join(WifiConnection<Wry>),
 }
@@ -177,6 +176,9 @@ impl WifiSession {
         &self,
         operation: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
+        if matches!(self, Self::Lan) {
+            return operation.await;
+        }
         tokio::select! {
             biased;
             result = operation => result,
@@ -188,6 +190,7 @@ impl WifiSession {
 
     async fn wait_for_end(&self) -> tauri_plugin_wifi::Result<()> {
         match self {
+            Self::Lan => std::future::pending().await,
             Self::Host(hotspot) => hotspot.wait_for_end().await,
             Self::Join(connection) => connection.wait_for_end().await,
         }
@@ -195,6 +198,7 @@ impl WifiSession {
 
     pub async fn close(self) {
         let result = match self {
+            Self::Lan => Ok(()),
             Self::Host(hotspot) => hotspot.stop().await,
             Self::Join(connection) => connection.disconnect().await,
         };
