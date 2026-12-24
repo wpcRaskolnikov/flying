@@ -1,31 +1,27 @@
-#[cfg(target_os = "android")]
-use super::service::NearbyService;
 use super::{
     NearbyState,
     ble::{Advertiser, PeerRegistry, Scanner},
-    coordinator::BleCoordinator,
-    events::{EVENT_AVAILABILITY_CHANGED, EVENT_PEERS_UPDATED, EVENT_STOPPED},
-    state::{ConfigChange, NearbyConfig},
+    events,
+    state::{Config as NearbyConfig, ConfigChange, Coordinator},
     transfer,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager as _};
 use tokio::sync::{Mutex, oneshot, watch};
-
 use tracing::{info, warn};
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 const SCAN_RETRY_DELAY: Duration = Duration::from_secs(15);
 
-pub(super) struct DiscoveryManager {
-    current: Mutex<Option<DiscoveryLease>>,
+pub struct Manager {
+    current: Mutex<Option<Lease>>,
     config: watch::Sender<NearbyConfig>,
     running: watch::Sender<bool>,
 }
 
-impl DiscoveryManager {
-    pub fn new(config: NearbyConfig) -> Self {
+impl Manager {
+    pub(super) fn new(config: NearbyConfig) -> Self {
         Self {
             current: Mutex::new(None),
             config: watch::channel(config).0,
@@ -33,19 +29,19 @@ impl DiscoveryManager {
         }
     }
 
-    pub fn config(&self) -> NearbyConfig {
+    pub(super) fn config(&self) -> NearbyConfig {
         self.config.borrow().clone()
     }
 
-    pub fn is_running(&self) -> bool {
+    pub(super) fn is_running(&self) -> bool {
         *self.running.borrow()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<bool> {
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
         self.running.subscribe()
     }
 
-    pub async fn set_enabled(
+    pub(super) async fn set_enabled(
         &self,
         app: &AppHandle,
         enabled: bool,
@@ -57,7 +53,7 @@ impl DiscoveryManager {
         .await
     }
 
-    pub async fn update_config(
+    pub(super) async fn update_config(
         &self,
         app: &AppHandle,
         name: Option<String>,
@@ -86,7 +82,7 @@ impl DiscoveryManager {
                     Some(lease) => lease.stop().await,
                     None => Ok(()),
                 };
-                let _ = app.emit(EVENT_STOPPED, ());
+                events::emit_stopped(app);
                 result?;
             }
             ConfigChange::SetEnabled(true) if ready && !self.is_running() => {
@@ -113,13 +109,12 @@ impl DiscoveryManager {
         Ok(change)
     }
 
-    async fn start(&self, app: &AppHandle) -> Result<DiscoveryLease, String> {
+    async fn start(&self, app: &AppHandle) -> Result<Lease, String> {
         let config = self.config();
         let advertiser = Advertiser::start(app, &config.device_name).await?;
         self.running.send_replace(true);
-        #[cfg(target_os = "android")]
-        app.state::<NearbyService>().set_listening(true);
-        let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
+        events::set_listening(app, true);
+        events::emit_availability_changed(app);
         info!("Nearby BLE advertising and BTP signaling started");
         let discovery = Discovery {
             app: app.clone(),
@@ -128,7 +123,7 @@ impl DiscoveryManager {
         Ok(discovery.spawn())
     }
 
-    pub async fn watch_recovery(&self, app: &AppHandle, coordinator: &BleCoordinator) {
+    pub(super) async fn watch_recovery(&self, app: &AppHandle, coordinator: &Coordinator) {
         let mut running = self.subscribe();
         let mut config = self.config.subscribe();
         while running.wait_for(|running| !*running).await.is_ok() {
@@ -142,7 +137,7 @@ impl DiscoveryManager {
         }
     }
 
-    async fn recover(&self, app: &AppHandle, coordinator: &BleCoordinator) -> Result<(), String> {
+    async fn recover(&self, app: &AppHandle, coordinator: &Coordinator) -> Result<(), String> {
         let Ok(mut current) = self.current.try_lock() else {
             return Ok(());
         };
@@ -163,12 +158,12 @@ impl DiscoveryManager {
 }
 
 #[must_use = "Dropping the lease signals discovery to stop"]
-struct DiscoveryLease {
+struct Lease {
     stop_tx: oneshot::Sender<()>,
     task: tauri::async_runtime::JoinHandle<Result<(), String>>,
 }
 
-impl DiscoveryLease {
+impl Lease {
     async fn stop(self) -> Result<(), String> {
         let _ = self.stop_tx.send(());
         self.task.await.map_err(|e| e.to_string())?
@@ -181,10 +176,10 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn spawn(self) -> DiscoveryLease {
+    fn spawn(self) -> Lease {
         let (stop_tx, stopped) = oneshot::channel();
         let task = tauri::async_runtime::spawn(self.run(stopped));
-        DiscoveryLease { stop_tx, task }
+        Lease { stop_tx, task }
     }
 
     async fn run(self, stopped: oneshot::Receiver<()>) -> Result<(), String> {
@@ -199,21 +194,15 @@ impl Discovery {
                 _ = serve(&app, &state, &mut advertiser) => (),
             }
             state.discovery.running.send_replace(false);
-            #[cfg(target_os = "android")]
-            app.state::<NearbyService>().set_listening(false);
+            events::set_listening(&app, false);
             advertiser.stop().await
         });
 
         state.peers.lock().unwrap().clear();
-        emit_peers(&app, &state.peers);
-        let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
+        events::emit_peers(&app, &state.peers);
+        events::emit_availability_changed(&app);
         scan.and(shutdown)
     }
-}
-
-fn emit_peers(app: &AppHandle, peers: &std::sync::Mutex<PeerRegistry>) {
-    let snapshot = peers.lock().unwrap().snapshot();
-    let _ = app.emit(EVENT_PEERS_UPDATED, snapshot);
 }
 
 async fn serve(app: &AppHandle, state: &NearbyState, advertiser: &mut Advertiser) {
@@ -252,7 +241,7 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
             _ = running.changed() => return Ok(()),
             ready = async {
                 let _ = visible.wait_for(|visible| *visible).await;
-                state.ble.acquire_scan().await
+                state.coordinator.acquire_scan().await
             } => ready,
         };
         // The window may have been hidden while waiting for a transfer to finish.
@@ -261,22 +250,15 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
         }
         match Scanner::start(app, Arc::clone(&state.peers)).await {
             Ok(mut scanner) => {
-                tokio::pin!(transfer_started);
-                let retry = loop {
-                    tokio::select! {
-                        biased;
-                        _ = running.changed() => break false,
-                        _ = &mut transfer_started => break false,
-                        _ = visible.wait_for(|visible| !*visible) => break false,
-                        update = scanner.update_peers() => match update {
-                            Ok(()) => emit_peers(app, &state.peers),
-                            Err(error) => {
-                                warn!("{error}");
-                                break true;
-                            }
-                        }
-                    }
-                };
+                let retry = run_scanner(
+                    app,
+                    &state.peers,
+                    &mut scanner,
+                    &mut running,
+                    &mut visible,
+                    transfer_started,
+                )
+                .await;
                 // Keep the scan permit until native cleanup has completed.
                 let result = scanner.stop().await;
                 if !*running.borrow() {
@@ -301,8 +283,34 @@ async fn scan(app: &AppHandle, state: &NearbyState) -> Result<(), String> {
     }
 }
 
+async fn run_scanner(
+    app: &AppHandle,
+    peers: &StdMutex<PeerRegistry>,
+    scanner: &mut Scanner,
+    running: &mut watch::Receiver<bool>,
+    visible: &mut watch::Receiver<bool>,
+    transfer_started: impl Future<Output = ()>,
+) -> bool {
+    tokio::pin!(transfer_started);
+    loop {
+        tokio::select! {
+            biased;
+            _ = running.changed() => return false,
+            _ = &mut transfer_started => return false,
+            _ = visible.wait_for(|visible| !*visible) => return false,
+            update = scanner.update_peers() => match update {
+                Ok(()) => events::emit_peers(app, peers),
+                Err(error) => {
+                    warn!("{error}");
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct ScanVisibility(watch::Sender<bool>);
+pub struct ScanVisibility(watch::Sender<bool>);
 
 impl ScanVisibility {
     pub fn set(&self, visible: bool) {
@@ -311,7 +319,7 @@ impl ScanVisibility {
     }
 
     #[cfg(desktop)]
-    pub async fn watch_windows(&self, app: &AppHandle, mut running: watch::Receiver<bool>) {
+    pub(super) async fn watch_windows(&self, app: &AppHandle, mut running: watch::Receiver<bool>) {
         while running.wait_for(|running| *running).await.is_ok() {
             while *running.borrow_and_update() {
                 self.set(app.webview_windows().values().any(|window| {

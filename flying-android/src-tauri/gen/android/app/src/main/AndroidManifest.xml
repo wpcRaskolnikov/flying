@@ -32,7 +32,7 @@
             android:name=".NearbyService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
-            android:stopWithTask="true" />
+            android:stopWithTask="false" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

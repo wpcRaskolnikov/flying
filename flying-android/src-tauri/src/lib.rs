@@ -50,7 +50,7 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_android_fs::init())
         .plugin(tauri_plugin_android_overlay::init())
-        .plugin(nearby::init_service());
+        .plugin(nearby::init_android_service());
 
     builder
         .manage(nearby::ScanVisibility::default())

@@ -1,4 +1,5 @@
-use super::TransferRequest;
+use super::negotiation::{CONFIRM_TIMEOUT, TransferRequest};
+use humansize::{BINARY, format_size};
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::oneshot;
@@ -7,9 +8,32 @@ const TITLE: &str = "Incoming Nearby Transfer";
 const ACCEPT: &str = "Accept";
 const DECLINE: &str = "Decline";
 
-pub(super) async fn confirm_incoming_transfer(app: &AppHandle, request: &TransferRequest) -> bool {
-    let message = request.message();
+pub(super) fn confirm<'a>(
+    app: &'a AppHandle,
+    request: &TransferRequest,
+) -> impl Future<Output = bool> + 'a {
+    let message = format_message(request);
+    async move {
+        tokio::time::timeout(CONFIRM_TIMEOUT, show_prompt(app, message))
+            .await
+            .unwrap_or(false)
+    }
+}
 
+fn format_message(request: &TransferRequest) -> String {
+    let kind = if request.is_folder { "folder" } else { "file" };
+    let mut sender = request.sender_name.to_owned();
+    if !request.sender_os.is_empty() {
+        sender.push_str(&format!(" ({})", request.sender_os));
+    }
+    let mut message = format!("{sender} wants to send {kind}:\n\n{}", request.file_name);
+    if request.total_size > 0 {
+        message.push_str(&format!(" ({})", format_size(request.total_size, BINARY)));
+    }
+    message
+}
+
+async fn show_prompt(app: &AppHandle, message: String) -> bool {
     #[cfg(target_os = "android")]
     if let Some(accepted) = confirm_overlay(app, &message).await {
         return accepted;
@@ -73,12 +97,12 @@ mod windows {
     use tracing::warn;
     use uuid::Uuid;
 
-    pub(super) struct DialogOwner(Window);
+    pub(super) struct Owner(Window);
 
     pub(super) fn attach_owner(
         app: &AppHandle,
         dialog: MessageDialogBuilder<Wry>,
-    ) -> (MessageDialogBuilder<Wry>, Option<DialogOwner>) {
+    ) -> (MessageDialogBuilder<Wry>, Option<Owner>) {
         let owner = WindowBuilder::new(app, format!("nearby-dialog-{}", Uuid::new_v4()))
             .visible(false)
             .focused(false)
@@ -86,7 +110,7 @@ mod windows {
             .always_on_top(true)
             .build();
         match owner {
-            Ok(window) => (dialog.parent(&window), Some(DialogOwner(window))),
+            Ok(window) => (dialog.parent(&window), Some(Owner(window))),
             Err(e) => {
                 warn!("Could not create Nearby dialog owner, using main window: {e}");
                 let dialog = match app.get_webview_window("main") {
@@ -98,7 +122,7 @@ mod windows {
         }
     }
 
-    impl Drop for DialogOwner {
+    impl Drop for Owner {
         fn drop(&mut self) {
             if let Err(e) = self.0.destroy() {
                 warn!("Could not destroy Nearby dialog owner: {e}");

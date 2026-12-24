@@ -1,16 +1,18 @@
+#[cfg(target_os = "android")]
+mod android_service;
 mod ble;
-mod coordinator;
+mod dialog;
 mod discovery;
 mod events;
-#[cfg(target_os = "android")]
-mod service;
+mod link;
+mod negotiation;
 mod state;
 mod transfer;
 
+#[cfg(target_os = "android")]
+pub(super) use android_service::init as init_android_service;
 pub use ble::NearbyPeer;
 pub(crate) use discovery::ScanVisibility;
-#[cfg(target_os = "android")]
-pub(super) use service::init as init_service;
 pub use state::{NearbyServiceState, NearbyState};
 
 use std::sync::Arc;
@@ -36,7 +38,10 @@ pub fn setup(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        state.discovery.watch_recovery(&app, &state.ble).await;
+        state
+            .discovery
+            .watch_recovery(&app, &state.coordinator)
+            .await;
     });
 }
 
@@ -84,7 +89,7 @@ pub async fn update_nearby_config(
 #[tauri::command]
 pub async fn nearby_open_background_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    service::open_background_settings(&app).await?;
+    android_service::open_background_settings(&app).await?;
     #[cfg(not(target_os = "android"))]
     let _ = app;
     Ok(())

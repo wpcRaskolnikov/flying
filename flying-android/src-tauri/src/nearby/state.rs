@@ -1,17 +1,17 @@
 use super::{
     NearbyPeer,
     ble::{self, PeerRegistry},
-    coordinator::BleCoordinator,
-    discovery::DiscoveryManager,
-    events::EVENT_STATE_CHANGED,
+    discovery::Manager as DiscoveryManager,
+    events,
 };
 #[cfg(target_os = "android")]
-use super::{overlay_granted, service};
+use super::{android_service, overlay_granted};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use std::sync::{Arc, Mutex as StdMutex};
+use tauri::AppHandle;
 use tauri_plugin_ble::{BleExt, PermissionState};
 use tauri_plugin_store::StoreExt;
+use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,12 +23,12 @@ pub struct NearbyServiceState {
     pub permissions_granted: bool,
     pub overlay_granted: bool,
     #[cfg(target_os = "android")]
-    pub background_status: Option<service::BackgroundStatus>,
+    pub background_status: Option<android_service::BackgroundStatus>,
     pub peers: Vec<NearbyPeer>,
 }
 
 #[derive(Clone)]
-pub(super) struct NearbyConfig {
+pub(super) struct Config {
     pub(super) device_name: String,
     pub(super) enabled: bool,
 }
@@ -40,7 +40,7 @@ pub(super) enum ConfigChange {
     Unchanged,
 }
 
-impl NearbyConfig {
+impl Config {
     pub(super) fn ready(&self) -> bool {
         self.enabled && !self.device_name.is_empty()
     }
@@ -94,24 +94,51 @@ impl NearbyConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        NearbyConfig {
+        Self {
             device_name,
             enabled,
         }
     }
 }
 
+#[derive(Default)]
+pub(super) struct Coordinator {
+    transfer: Arc<Mutex<()>>,
+    scanning: Mutex<()>,
+    transfer_started: Notify,
+}
+
+impl Coordinator {
+    pub(super) async fn acquire_scan(&self) -> (MutexGuard<'_, ()>, impl Future<Output = ()> + '_) {
+        // Register before releasing the transfer lock so a transfer can't wake us too early.
+        let _idle = self.transfer.lock().await;
+        (self.scanning.lock().await, self.transfer_started.notified())
+    }
+
+    pub(super) async fn try_acquire_transfer(&self) -> Option<OwnedMutexGuard<()>> {
+        let permit = self.transfer.clone().try_lock_owned().ok()?;
+        self.transfer_started.notify_waiters();
+        // Native scan cleanup must finish before the transfer can use BLE.
+        drop(self.scanning.lock().await);
+        Some(permit)
+    }
+
+    pub(super) fn try_acquire_recovery(&self) -> Option<MutexGuard<'_, ()>> {
+        self.transfer.try_lock().ok()
+    }
+}
+
 pub struct NearbyState {
-    pub(super) ble: BleCoordinator,
+    pub(super) coordinator: Coordinator,
     pub(super) discovery: DiscoveryManager,
-    pub(super) peers: Arc<Mutex<PeerRegistry>>,
+    pub(super) peers: Arc<StdMutex<PeerRegistry>>,
 }
 
 impl NearbyState {
     pub(super) fn new(app: &AppHandle) -> Self {
         Self {
-            ble: BleCoordinator::default(),
-            discovery: DiscoveryManager::new(NearbyConfig::load(app)),
+            coordinator: Coordinator::default(),
+            discovery: DiscoveryManager::new(Config::load(app)),
             peers: Arc::default(),
         }
     }
@@ -126,14 +153,16 @@ impl NearbyState {
             .capabilities()
             .await
             .is_ok_and(|caps| caps.enabled);
-        let NearbyConfig {
+        let Config {
             enabled,
             device_name,
         } = self.discovery.config();
         let running = self.discovery.is_running();
         #[cfg(target_os = "android")]
-        let (overlay_granted, background_status) =
-            tokio::join!(overlay_granted(app), service::background_status(app));
+        let (overlay_granted, background_status) = tokio::join!(
+            overlay_granted(app),
+            android_service::background_status(app)
+        );
 
         NearbyServiceState {
             enabled,
@@ -158,12 +187,12 @@ impl NearbyState {
     ) -> Result<NearbyServiceState, String> {
         #[cfg(target_os = "android")]
         if matches!(result, Ok(ConfigChange::SetEnabled(true))) && self.discovery.is_running() {
-            service::request_notifications(app).await;
+            android_service::request_notifications(app).await;
         }
 
         // Report the applied configuration even if BLE could not start or stop.
         let snapshot = self.snapshot(app).await;
-        let _ = app.emit(EVENT_STATE_CHANGED, &snapshot);
+        events::emit_state_changed(app, &snapshot);
         result.map(|_| snapshot)
     }
 }
