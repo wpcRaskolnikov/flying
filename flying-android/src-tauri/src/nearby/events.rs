@@ -6,6 +6,7 @@ use std::sync::Mutex;
 #[cfg(target_os = "android")]
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::OwnedMutexGuard;
 
 const EVENT_STATE_CHANGED: &str = "nearby-state-changed";
 const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
@@ -21,11 +22,23 @@ pub(super) fn emit_peers(app: &AppHandle, peers: &Mutex<PeerRegistry>) {
     let _ = app.emit(EVENT_PEERS_UPDATED, snapshot);
 }
 
-pub(super) struct TransferReporter {
+#[must_use = "Keep the lease alive until the transfer and Wi-Fi cleanup finish"]
+pub(super) struct Lease {
     app: AppHandle,
+    _permit: OwnedMutexGuard<()>,
     #[cfg(target_os = "android")]
     request_id: String,
     target: ReportTarget,
+    pending_receive: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Discovery can drop the receive future before it observes shutdown.
+        if self.pending_receive {
+            self.rejected(None);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -60,28 +73,49 @@ impl TransferStatusEvent<'_> {
     }
 }
 
-impl TransferReporter {
-    pub(super) fn sending(app: AppHandle, request_id: uuid::Uuid, ble_address: String) -> Self {
+impl Lease {
+    pub(super) fn sending(
+        app: AppHandle,
+        permit: OwnedMutexGuard<()>,
+        request_id: uuid::Uuid,
+        ble_address: String,
+    ) -> Self {
         #[cfg(not(target_os = "android"))]
         let _ = request_id;
         Self {
             app,
+            _permit: permit,
             #[cfg(target_os = "android")]
             request_id: request_id.to_string(),
             target: ReportTarget::Send { ble_address },
+            pending_receive: false,
         }
     }
 
-    pub(super) fn receiving(app: AppHandle, request: &TransferRequest) -> Self {
+    pub(super) fn receiving(
+        app: AppHandle,
+        permit: OwnedMutexGuard<()>,
+        request: &TransferRequest,
+    ) -> Self {
         Self {
             app,
+            _permit: permit,
             #[cfg(target_os = "android")]
             request_id: request.request_id.to_string(),
+            pending_receive: true,
             target: ReportTarget::Receive {
                 sender_name: request.sender_name.clone(),
                 file_name: request.file_name.clone(),
             },
         }
+    }
+
+    pub(super) fn finish_negotiation(&mut self) {
+        self.pending_receive = false;
+    }
+
+    pub(super) fn app(&self) -> &AppHandle {
+        &self.app
     }
 
     pub(super) fn waiting(&self) {
@@ -125,5 +159,38 @@ impl TransferReporter {
         if let Some(name) = event.frontend_event() {
             let _ = self.app.emit(name, event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_is_only_visible_to_the_sender_frontend() {
+        let send = ReportTarget::Send {
+            ble_address: "peer".into(),
+        };
+        let receive = ReportTarget::Receive {
+            sender_name: "phone".into(),
+            file_name: "photo.jpg".into(),
+        };
+        let event = TransferStatusEvent {
+            target: &send,
+            status: "waiting",
+            progress: None,
+            message: None,
+        };
+        assert_eq!(event.frontend_event(), Some(EVENT_SEND_STATUS));
+        let event = TransferStatusEvent {
+            target: &receive,
+            ..event
+        };
+        assert_eq!(event.frontend_event(), None);
+        let rejected = TransferStatusEvent {
+            status: "rejected",
+            ..event
+        };
+        assert_eq!(rejected.frontend_event(), Some(EVENT_RECEIVE_STATUS));
     }
 }

@@ -1,78 +1,72 @@
 #[cfg(target_os = "android")]
 use super::android_service::NearbyService;
-use super::{events::TransferReporter, link::Endpoint, negotiation::Link};
-use flying::metadata::Metadata;
-#[cfg(target_os = "android")]
-use flying::metadata::Type;
+use super::{TransferRequest, events, link::Endpoint, models::Link};
+use flying::metadata::{Metadata, Type};
 use std::path::PathBuf;
 use tauri::AppHandle;
 #[cfg(target_os = "android")]
 use tauri::Manager;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
+use tauri_plugin_os::platform;
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
-pub(super) struct Transfer {
-    app: AppHandle,
-    reporter: TransferReporter,
-    link: Link,
-    payload: Payload,
-    // Keep the transfer permit until the Wi-Fi session finishes cleanup.
-    _permit: OwnedMutexGuard<()>,
+pub(super) struct PreparedTransfer(Payload);
+
+pub(super) async fn prepare_send(
+    app: &AppHandle,
+    file_uri: String,
+    sender_name: String,
+) -> Result<(PreparedTransfer, TransferRequest), String> {
+    let (source, meta) = SendSource::prepare(app, file_uri).await?;
+    let is_folder = meta.transfer_type == Type::Folder;
+    let request = TransferRequest {
+        request_id: Uuid::new_v4(),
+        sender_name,
+        sender_os: platform().into(),
+        file_name: meta.relative_path,
+        total_size: if is_folder { 0 } else { meta.size },
+        is_folder,
+    };
+    Ok((PreparedTransfer(Payload::Send(source)), request))
 }
 
-impl Transfer {
-    pub(super) fn new(
-        app: AppHandle,
-        reporter: TransferReporter,
-        link: Link,
-        payload: Payload,
-        permit: OwnedMutexGuard<()>,
-    ) -> Self {
-        Self {
-            app,
-            reporter,
-            link,
-            payload,
-            _permit: permit,
-        }
-    }
-
-    pub(super) async fn run(self) {
-        let Self {
-            app,
-            reporter,
-            link: Link { endpoint, password },
-            payload,
-            _permit,
-        } = self;
-        reporter.connecting(match &endpoint {
-            Endpoint::Lan(_) => "Connecting over local network…",
-            Endpoint::Host(_) => "Waiting for peer to join hotspot…",
-            Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
-        });
-        let (lease, stream) = match endpoint.connect(&app).await {
-            Ok(connected) => connected,
-            Err(error) => return reporter.failed(&error),
-        };
-        let result = lease
-            .wait(payload.execute(&app, stream, &password, &reporter))
-            .await;
-        lease.close().await;
-        match result {
-            Ok(()) => reporter.completed(payload.completion_message()),
-            Err(error) => reporter.failed(&error),
-        }
-    }
+pub(super) fn prepare_receive(app: &AppHandle) -> Result<PreparedTransfer, String> {
+    let output_dir = PathBuf::from(crate::utils::get_default_folder(app.clone())?);
+    Ok(PreparedTransfer(Payload::Receive { output_dir }))
 }
 
-pub(super) enum Payload {
+pub(super) fn start(reporter: events::Lease, link: Link, prepared: PreparedTransfer) {
+    tauri::async_runtime::spawn(prepared.0.run(reporter, link));
+}
+
+enum Payload {
     Send(SendSource),
     Receive { output_dir: PathBuf },
 }
 
 impl Payload {
+    async fn run(self, reporter: events::Lease, link: Link) {
+        let Link { endpoint, password } = link;
+        reporter.connecting(match &endpoint {
+            Endpoint::Lan(_) => "Connecting over local network…",
+            Endpoint::Host(_) => "Waiting for peer to join hotspot…",
+            Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
+        });
+        let (lease, stream) = match endpoint.connect(reporter.app()).await {
+            Ok(connected) => connected,
+            Err(error) => return reporter.failed(&error),
+        };
+        let result = lease.wait(self.execute(&reporter, stream, &password)).await;
+        lease.close().await;
+        match result {
+            Ok(()) => reporter.completed(self.completion_message()),
+            Err(error) => reporter.failed(&error),
+        }
+    }
+
     fn completion_message(&self) -> Option<String> {
         match self {
             Self::Send(_) => None,
@@ -82,13 +76,12 @@ impl Payload {
 
     async fn execute(
         &self,
-        app: &AppHandle,
+        reporter: &events::Lease,
         stream: TcpStream,
         password: &str,
-        reporter: &TransferReporter,
     ) -> Result<(), String> {
         #[cfg(target_os = "android")]
-        let mut cancellation = app.state::<NearbyService>().cancellation();
+        let mut cancellation = reporter.app().state::<NearbyService>().cancellation();
         reporter.progress(0);
         let (tx, mut rx) = mpsc::channel(32);
         let operation = async {
@@ -98,7 +91,7 @@ impl Payload {
                         .await
                         .map_err(|e| format!("Receive failed: {e}"))
                 }
-                Self::Send(source) => source.send(app, stream, password, tx).await,
+                Self::Send(source) => source.send(reporter.app(), stream, password, tx).await,
             }
         };
         #[cfg(target_os = "android")]
@@ -119,14 +112,11 @@ impl Payload {
 }
 
 #[cfg(target_os = "android")]
-pub(super) struct SendSource(FsUri);
+struct SendSource(FsUri);
 
 #[cfg(target_os = "android")]
 impl SendSource {
-    pub(super) async fn prepare(
-        app: &AppHandle,
-        file_uri: String,
-    ) -> Result<(Self, Metadata), String> {
+    async fn prepare(app: &AppHandle, file_uri: String) -> Result<(Self, Metadata), String> {
         let uri = FsUri::from_json_str(&file_uri)
             .map_err(|e| format!("Invalid Android file URI: {e}"))?;
         let api = app.android_fs_async();
@@ -164,14 +154,11 @@ impl SendSource {
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) struct SendSource(PathBuf);
+struct SendSource(PathBuf);
 
 #[cfg(not(target_os = "android"))]
 impl SendSource {
-    pub(super) async fn prepare(
-        _app: &AppHandle,
-        file_uri: String,
-    ) -> Result<(Self, Metadata), String> {
+    async fn prepare(_app: &AppHandle, file_uri: String) -> Result<(Self, Metadata), String> {
         let path = PathBuf::from(file_uri);
         let metadata = Metadata::from_path(&path, None)
             .await

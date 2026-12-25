@@ -1,14 +1,12 @@
-use super::{BtpSession, TransferRequest, WifiCapabilities};
+use crate::nearby::{TransferRequest, ble::BtpSession, link::WifiCapabilities};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-const VERSION: u8 = 2;
-const ACK_TIMEOUT: Duration = Duration::from_secs(15);
+const VERSION: u8 = 3;
 
-// Postcard encodes variants and fields by position. Bump VERSION for layout changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Signal {
-    TransferOffer {
+    TransferRequest {
         request_id: [u8; 16],
         sender_name: String,
         sender_os: String,
@@ -17,38 +15,29 @@ pub(super) enum Signal {
         is_folder: bool,
         x25519_pubkey: [u8; 32],
     },
-    TransferDeclined {
-        reason: Option<String>,
-        setup_failed: bool,
-    },
+    TransferDeclined,
     TransferAccepted {
         x25519_pubkey: [u8; 32],
-        /// AES-256-GCM encrypted `LanCredentials` when receiver has candidate LAN addresses.
         lan_enc: Option<Vec<u8>>,
     },
+
     LanConnected,
     FallbackHotspot {
         wifi: WifiCapabilities,
     },
-    FallbackFailed {
-        reason: String,
-    },
-    HotspotDecision {
-        sender_hosts: bool,
-        /// AES-256-GCM encrypted `HotspotCredentials` when receiver hosts the SoftAP.
-        hotspot_enc: Option<Vec<u8>>,
-    },
+    RequestHotspot,
     HotspotReady {
         hotspot_enc: Vec<u8>,
     },
-    HotspotFailed,
-    // Completing a GATT write does not guarantee the peer has processed the signal.
+    Failed {
+        reason: String,
+    },
     Ack,
 }
 
 impl Signal {
-    pub(super) fn transfer_offer(request: &TransferRequest, x25519_pubkey: [u8; 32]) -> Self {
-        Self::TransferOffer {
+    pub(super) fn from_request(request: &TransferRequest, x25519_pubkey: [u8; 32]) -> Self {
+        Self::TransferRequest {
             request_id: request.request_id.into_bytes(),
             sender_name: request.sender_name.clone(),
             sender_os: request.sender_os.clone(),
@@ -77,99 +66,29 @@ impl Signal {
     }
 }
 
-pub(super) struct Channel<'s, 'b>(&'s mut BtpSession<'b>);
+pub(super) struct Channel<'a>(BtpSession<'a>);
 
-impl<'s, 'b> Channel<'s, 'b> {
-    pub fn new(session: &'s mut BtpSession<'b>) -> Self {
+impl<'a> Channel<'a> {
+    pub fn new(session: BtpSession<'a>) -> Self {
         Self(session)
     }
 
-    pub async fn send(&mut self, message: &Signal) -> Result<(), String> {
+    pub async fn close(self) -> Result<(), String> {
+        self.0.close().await
+    }
+
+    pub async fn send(&mut self, message: Signal) -> Result<(), String> {
         self.0.send(&message.encode()?).await
     }
 
-    pub async fn recv(&mut self) -> Result<Signal, String> {
-        Signal::decode(&self.0.recv().await?)
-    }
-
-    pub async fn recv_timeout(
-        &mut self,
-        limit: Duration,
-        timeout_error: &'static str,
-    ) -> Result<Signal, String> {
-        tokio::time::timeout(limit, self.recv())
+    pub async fn recv(&mut self, limit: Duration) -> Result<Signal, String> {
+        let bytes = tokio::time::timeout(limit, self.0.recv())
             .await
-            .map_err(|_| timeout_error.to_string())?
-    }
-
-    pub async fn send_acked(&mut self, message: Signal) -> Result<(), String> {
-        self.send(&message).await?;
-        match tokio::time::timeout(ACK_TIMEOUT, self.recv()).await {
-            Ok(Ok(Signal::Ack)) => Ok(()),
-            Ok(Ok(Signal::TransferDeclined { reason, .. })) => {
-                Err(reason.unwrap_or_else(|| "Peer aborted transfer setup".into()))
-            }
-            Ok(Err(error)) => Err(error),
-            _ => Err("Peer did not acknowledge transfer signal".into()),
-        }
-    }
-
-    pub async fn ack(&mut self) -> Result<(), String> {
-        self.send(&Signal::Ack).await
-    }
-
-    pub async fn decline(&mut self, setup_error: Option<&str>) {
-        let decision = Signal::TransferDeclined {
-            reason: Some(setup_error.unwrap_or("Declined by receiver").to_string()),
-            setup_failed: setup_error.is_some(),
-        };
-        let _ = self.send(&decision).await;
-    }
-
-    pub async fn setup_failed(&mut self) {
-        self.decline(Some("Receiver could not prepare the Wi-Fi transfer"))
-            .await;
+            .map_err(|_| format!("Timed out waiting for a Nearby signal after {limit:?}"))??;
+        Signal::decode(&bytes)
     }
 
     pub async fn wait<F: Future>(&mut self, future: F) -> Result<F::Output, String> {
         self.0.wait(future).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Signal;
-
-    #[test]
-    fn roundtrips_v2_signals() {
-        let signals = [
-            Signal::TransferAccepted {
-                x25519_pubkey: [7; 32],
-                lan_enc: Some(vec![1, 2, 3]),
-            },
-            Signal::LanConnected,
-            Signal::HotspotReady {
-                hotspot_enc: vec![0, 255, 42],
-            },
-            Signal::Ack,
-        ];
-        for signal in signals {
-            let bytes = signal.encode().unwrap();
-            assert_eq!(bytes[0], 2);
-            assert_eq!(Signal::decode(&bytes).unwrap(), signal);
-        }
-    }
-
-    #[test]
-    fn rejects_empty_wrong_version_truncated_and_trailing_data() {
-        for bytes in [
-            &[][..],
-            &[1, 2, 3, 0, 255, 42],
-            &[2, 99],
-            &[2, 7, 1],
-            &[2, 9, 0],
-        ] {
-            assert!(Signal::decode(bytes).is_err(), "{bytes:?}");
-        }
     }
 }

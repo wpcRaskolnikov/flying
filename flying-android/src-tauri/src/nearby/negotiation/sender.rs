@@ -1,153 +1,167 @@
 use super::{
-    ACCEPT_TIMEOUT, BtpSession, Channel, Endpoint, HOTSPOT_DECISION_TIMEOUT, KeyExchange, Link,
-    Secrets, Signal, TransferReporter, TransferRequest, WifiCapabilities, probe_lan, start_host,
+    CONFIRM_TIMEOUT, HOTSPOT_READY_WAIT_TIMEOUT, Link,
+    crypto::{KeyExchange, Secrets},
+    join_hotspot, notify_failure,
+    protocol::{Channel, Signal},
+    start_hotspot, wait_ack,
 };
-use tauri::AppHandle;
-use tokio::net::TcpStream;
+use crate::nearby::{
+    NearbyState, TransferRequest,
+    ble::BtpSession,
+    events,
+    link::{Endpoint, PREPARE_TIMEOUT, WifiCapabilities, probe_lan},
+    transfer,
+};
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Manager as _};
+use tokio::sync::watch;
 
-pub enum Outcome {
+const ACCEPT_TIMEOUT: Duration = CONFIRM_TIMEOUT.saturating_add(Duration::from_secs(15));
+const HOTSPOT_DECISION_TIMEOUT: Duration =
+    PREPARE_TIMEOUT.saturating_add(HOTSPOT_READY_WAIT_TIMEOUT);
+
+enum Outcome {
     Accepted(Link),
-    Rejected(Option<String>),
+    Rejected,
 }
 
-pub async fn offer(
-    app: &AppHandle,
-    session: &mut BtpSession<'_>,
-    request: &TransferRequest,
-    reporter: &TransferReporter,
-) -> Result<Outcome, String> {
-    let mut channel = Channel::new(session);
-    Sender {
-        app,
-        request,
-        reporter,
+pub async fn send(app: AppHandle, ble_address: String, file_uri: String) -> Result<String, String> {
+    let state = app.state::<Arc<NearbyState>>();
+    if !state.is_running() {
+        return Err("Nearby discovery is not running".into());
     }
-    .run(&mut channel)
-    .await
-}
-
-struct Sender<'a> {
-    app: &'a AppHandle,
-    request: &'a TransferRequest,
-    reporter: &'a TransferReporter,
-}
-
-impl Sender<'_> {
-    async fn run(&self, channel: &mut Channel<'_, '_>) -> Result<Outcome, String> {
-        let kx = KeyExchange::generate()?;
-        channel
-            .send(&Signal::transfer_offer(self.request, kx.public_key()))
-            .await?;
-        self.reporter.waiting();
-
-        let response = channel
-            .recv_timeout(ACCEPT_TIMEOUT, "Timed out waiting for transfer decision")
-            .await?;
-        let (peer_public, lan_enc) = match response {
-            Signal::TransferDeclined {
-                reason,
-                setup_failed,
-            } => {
-                if setup_failed {
-                    return Err(reason.unwrap_or_else(|| "Receiver setup failed".into()));
-                }
-                return Ok(Outcome::Rejected(reason));
-            }
-            Signal::TransferAccepted {
-                x25519_pubkey,
-                lan_enc,
-            } => (x25519_pubkey, lan_enc),
-            _ => return Err("Expected a transfer decision".into()),
-        };
-
-        let secrets = kx.derive(&peer_public, self.request.request_id)?;
-        if let Some(stream) = self.try_lan(channel, lan_enc, &secrets).await? {
-            channel.send_acked(Signal::LanConnected).await?;
-            return Ok(Outcome::Accepted(Link {
-                endpoint: Endpoint::Lan(stream),
-                password: secrets.into_password(),
-            }));
-        }
-
-        let endpoint = self.fallback_hotspot(channel, &secrets).await?;
-        Ok(Outcome::Accepted(Link {
-            endpoint,
-            password: secrets.into_password(),
-        }))
+    let permit = state
+        .coordinator
+        .try_acquire_transfer()
+        .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
+    if !state.peers.lock().unwrap().contains(&ble_address) {
+        return Err("Nearby peer not found".into());
     }
-
-    async fn try_lan(
-        &self,
-        channel: &mut Channel<'_, '_>,
-        lan_enc: Option<Vec<u8>>,
-        secrets: &Secrets,
-    ) -> Result<Option<TcpStream>, String> {
-        let Some(enc) = lan_enc else {
-            return Ok(None);
-        };
-        let creds = secrets.open_lan(enc)?;
-        self.reporter.connecting("Trying local network…");
-        channel
-            .wait(probe_lan(&creds, secrets.lan_probe_key()))
-            .await
-    }
-
-    async fn fallback_hotspot(
-        &self,
-        channel: &mut Channel<'_, '_>,
-        secrets: &Secrets,
-    ) -> Result<Endpoint, String> {
-        self.reporter.connecting("Checking Wi-Fi access…");
-        let wifi = match channel.wait(WifiCapabilities::prepare(self.app)).await? {
-            Ok(wifi) => wifi,
+    let (prepared, request) =
+        transfer::prepare_send(&app, file_uri, state.config().device_name).await?;
+    let request_id = request.request_id;
+    let running = state.subscribe();
+    let negotiation = state.coordinator.acquire_negotiation().await;
+    let reporter = events::Lease::sending(app, permit, request_id, ble_address.clone());
+    tauri::async_runtime::spawn(async move {
+        let result = connect_and_negotiate(&reporter, &ble_address, &request, running).await;
+        drop(negotiation);
+        match result {
+            Ok(Outcome::Accepted(link)) => transfer::start(reporter, link, prepared),
+            Ok(Outcome::Rejected) => reporter.rejected(Some("Declined by receiver".into())),
             Err(error) => {
-                let _ = channel
-                    .send_acked(Signal::FallbackFailed {
-                        reason: error.clone(),
-                    })
-                    .await;
-                return Err(error);
+                reporter.failed(&error);
+                tracing::warn!("Nearby send negotiation failed: {error}");
             }
-        };
-        channel.send(&Signal::FallbackHotspot { wifi }).await?;
-        self.reporter
-            .connecting("Waiting for temporary Wi-Fi hotspot…");
-
-        let response = channel
-            .recv_timeout(
-                HOTSPOT_DECISION_TIMEOUT,
-                "Timed out waiting for Wi-Fi hotspot negotiation",
-            )
-            .await?;
-        let (sender_hosts, hotspot_enc) = match response {
-            Signal::TransferDeclined { reason, .. } => {
-                return Err(reason.unwrap_or_else(|| "Receiver setup failed".into()));
-            }
-            Signal::HotspotDecision {
-                sender_hosts,
-                hotspot_enc,
-            } => (sender_hosts, hotspot_enc),
-            _ => return Err("Expected hotspot decision".into()),
-        };
-
-        if sender_hosts {
-            let (endpoint, hotspot_enc) = match channel
-                .wait(start_host(self.app, self.reporter, secrets))
-                .await?
-            {
-                Ok(started) => started,
-                Err(error) => {
-                    let _ = channel.send_acked(Signal::HotspotFailed).await;
-                    return Err(error);
-                }
-            };
-            channel
-                .send_acked(Signal::HotspotReady { hotspot_enc })
-                .await?;
-            Ok(endpoint)
-        } else {
-            let enc = hotspot_enc.ok_or("Missing receiver hotspot credentials")?;
-            Ok(Endpoint::Join(secrets.open_hotspot(enc)?))
         }
+    });
+    Ok(request_id.to_string())
+}
+
+async fn connect_and_negotiate(
+    reporter: &events::Lease,
+    address: &str,
+    request: &TransferRequest,
+    mut running: watch::Receiver<bool>,
+) -> Result<Outcome, String> {
+    if !*running.borrow() {
+        return Err("Nearby discovery stopped".into());
+    }
+    reporter.connecting("Connecting to device…");
+    let exchange = async {
+        let session = BtpSession::connect(reporter.app(), address).await?;
+        let mut channel = Channel::new(session);
+        reporter.connecting("Sending transfer request…");
+        let result = negotiate(reporter, &mut channel, request).await;
+        if let Err(error) = channel.close().await {
+            tracing::warn!("Failed to close Nearby BLE connection: {error}");
+        }
+        result
+    };
+    tokio::select! {
+        biased;
+        _ = running.changed() => Err("Nearby discovery stopped".into()),
+        result = exchange => result,
+    }
+}
+
+async fn negotiate(
+    reporter: &events::Lease,
+    channel: &mut Channel<'_>,
+    request: &TransferRequest,
+) -> Result<Outcome, String> {
+    let kx = KeyExchange::generate()?;
+    channel
+        .send(Signal::from_request(request, kx.public_key()))
+        .await?;
+    reporter.waiting();
+
+    let response = channel.recv(ACCEPT_TIMEOUT).await?;
+    let (peer_public, lan_enc) = match response {
+        Signal::Failed { reason } => return Err(reason),
+        Signal::TransferDeclined => return Ok(Outcome::Rejected),
+        Signal::TransferAccepted {
+            x25519_pubkey,
+            lan_enc,
+        } => (x25519_pubkey, lan_enc),
+        _ => return Err("Expected a transfer decision".into()),
+    };
+
+    let secrets = kx.derive(&peer_public, request.request_id)?;
+    let lan_stream = match lan_enc.map(|enc| secrets.open_lan(enc)) {
+        Some(Ok(creds)) => {
+            reporter.connecting("Trying local network…");
+            channel
+                .wait(probe_lan(&creds, secrets.lan_probe_key()))
+                .await?
+        }
+        Some(Err(error)) => {
+            notify_failure(channel, "Invalid LAN credentials").await;
+            return Err(error);
+        }
+        None => None,
+    };
+    let endpoint = if let Some(stream) = lan_stream {
+        channel.send(Signal::LanConnected).await?;
+        wait_ack(channel).await?;
+        Endpoint::Lan(stream)
+    } else {
+        fallback_hotspot(reporter, channel, &secrets).await?
+    };
+    Ok(Outcome::Accepted(Link {
+        endpoint,
+        password: secrets.into_password(),
+    }))
+}
+
+async fn fallback_hotspot(
+    reporter: &events::Lease,
+    channel: &mut Channel<'_>,
+    secrets: &Secrets,
+) -> Result<Endpoint, String> {
+    reporter.connecting("Checking Wi-Fi access…");
+    let wifi = match channel
+        .wait(WifiCapabilities::prepare(reporter.app()))
+        .await?
+    {
+        Ok(wifi) => wifi,
+        Err(error) => {
+            notify_failure(channel, &error).await;
+            return Err(error);
+        }
+    };
+    channel.send(Signal::FallbackHotspot { wifi }).await?;
+    reporter.connecting("Waiting for temporary Wi-Fi hotspot…");
+
+    let response = channel.recv(HOTSPOT_DECISION_TIMEOUT).await?;
+    match response {
+        Signal::RequestHotspot => {
+            reporter.connecting("Starting temporary Wi-Fi hotspot…");
+            start_hotspot(reporter.app(), channel, secrets).await
+        }
+        Signal::HotspotReady { hotspot_enc } => join_hotspot(channel, secrets, hotspot_enc).await,
+        Signal::Failed { reason } => Err(reason),
+        _ => Err("Expected hotspot decision".into()),
     }
 }

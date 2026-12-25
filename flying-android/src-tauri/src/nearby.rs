@@ -1,19 +1,19 @@
 #[cfg(target_os = "android")]
 mod android_service;
 mod ble;
-mod dialog;
 mod discovery;
 mod events;
 mod link;
+mod models;
 mod negotiation;
 mod state;
 mod transfer;
 
 #[cfg(target_os = "android")]
 pub(super) use android_service::init as init_android_service;
-pub use ble::NearbyPeer;
 pub(crate) use discovery::ScanVisibility;
-pub use state::{NearbyServiceState, NearbyState};
+use models::TransferRequest;
+pub use models::{NearbyPeer, NearbyServiceState, NearbyState};
 
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -21,16 +21,6 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(target_os = "android")]
 use tauri_plugin_ble::PermissionState;
-use uuid::Uuid;
-
-struct TransferRequest {
-    request_id: Uuid,
-    sender_name: String,
-    sender_os: String,
-    file_name: String,
-    total_size: u64,
-    is_folder: bool,
-}
 
 pub fn setup(app: &AppHandle) {
     let state = Arc::new(NearbyState::new(app));

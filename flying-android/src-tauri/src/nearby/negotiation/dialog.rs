@@ -1,4 +1,4 @@
-use super::TransferRequest;
+use crate::nearby::TransferRequest;
 use humansize::{BINARY, format_size};
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -65,7 +65,7 @@ async fn show_prompt(app: &AppHandle, message: String) -> bool {
 async fn confirm_overlay(app: &AppHandle, message: &str) -> Option<bool> {
     use tauri_plugin_android_overlay::AndroidOverlayExt;
 
-    if !super::overlay_granted(app).await {
+    if !crate::nearby::overlay_granted(app).await {
         return None;
     }
     match app
