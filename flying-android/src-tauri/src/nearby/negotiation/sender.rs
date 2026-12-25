@@ -28,7 +28,7 @@ pub struct Sender {
 }
 
 impl Sender {
-    fn emit(&self, status: Status<'_>) {
+    fn emit(&self, status: Status) {
         events::emit_send(&self.app, &self.request, &self.address, status);
     }
 
@@ -41,7 +41,7 @@ impl Sender {
             app,
             request,
             address,
-            Status::Connecting("Connecting to device…"),
+            Status::Connecting("Connecting to device…".into()),
         );
         let session = BtpSession::connect(app, address).await?;
         Ok(Self {
@@ -73,7 +73,7 @@ impl Sender {
     }
 
     async fn send_request(&mut self) -> Result<Option<(Secrets, Option<Vec<u8>>)>, String> {
-        self.emit(Status::Connecting("Sending transfer request…"));
+        self.emit(Status::Connecting("Sending transfer request…".into()));
         let kx = KeyExchange::generate()?;
         self.channel
             .send(Signal::TransferRequest {
@@ -107,7 +107,7 @@ impl Sender {
         };
         let creds = report_err(&mut self.channel, secrets.open_lan(encrypted)).await?;
 
-        self.emit(Status::Connecting("Trying local network…"));
+        self.emit(Status::Connecting("Trying local network…".into()));
         let stream = self
             .channel
             .wait(probe_lan(&creds, secrets.lan_probe_key()))
@@ -124,7 +124,7 @@ impl Sender {
     }
 
     async fn negotiate_hotspot(&mut self, secrets: &Secrets) -> Result<Endpoint, String> {
-        self.emit(Status::Connecting("Checking Wi-Fi access…"));
+        self.emit(Status::Connecting("Checking Wi-Fi access…".into()));
         let wifi = self
             .channel
             .wait(WifiCapabilities::prepare(&self.app))
@@ -132,11 +132,15 @@ impl Sender {
         let wifi = report_err(&mut self.channel, wifi).await?;
 
         self.channel.send(Signal::FallbackHotspot { wifi }).await?;
-        self.emit(Status::Connecting("Waiting for temporary Wi-Fi hotspot…"));
+        self.emit(Status::Connecting(
+            "Waiting for temporary Wi-Fi hotspot…".into(),
+        ));
 
         match self.channel.recv(HOTSPOT_DECISION_TIMEOUT).await? {
             Signal::RequestHotspot => {
-                self.emit(Status::Connecting("Starting temporary Wi-Fi hotspot…"));
+                self.emit(Status::Connecting(
+                    "Starting temporary Wi-Fi hotspot…".into(),
+                ));
                 start_hotspot(&self.app, &mut self.channel, secrets).await
             }
             Signal::HotspotReady { hotspot_enc } => {

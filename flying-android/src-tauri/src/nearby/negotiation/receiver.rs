@@ -30,7 +30,7 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    fn emit(&self, status: Status<'_>) {
+    fn emit(&self, status: Status) {
         events::emit_receive(&self.app, &self.request, status);
     }
 
@@ -114,7 +114,7 @@ impl Receiver {
 
         let (lan_enc, lan_server) = match LanServer::start(secrets.lan_probe_key()) {
             Ok((server, creds)) => {
-                self.emit(Status::Connecting("Trying local network…"));
+                self.emit(Status::Connecting("Trying local network…".into()));
                 let enc = report_err(&mut self.channel, secrets.seal_lan(&creds)).await?;
                 (Some(enc), Some(server))
             }
@@ -162,7 +162,7 @@ impl Receiver {
         sender_wifi: WifiCapabilities,
         secrets: &Secrets,
     ) -> Result<Endpoint, String> {
-        self.emit(Status::Connecting("Checking Wi-Fi access…"));
+        self.emit(Status::Connecting("Checking Wi-Fi access…".into()));
         let host = self
             .channel
             .wait(WifiCapabilities::prepare(&self.app))
@@ -172,13 +172,15 @@ impl Receiver {
 
         match host {
             Host::Receiver => {
-                self.emit(Status::Connecting("Starting temporary Wi-Fi hotspot…"));
+                self.emit(Status::Connecting(
+                    "Starting temporary Wi-Fi hotspot…".into(),
+                ));
                 start_hotspot(&self.app, &mut self.channel, secrets).await
             }
             Host::Sender => {
                 self.channel.send(Signal::RequestHotspot).await?;
                 self.emit(Status::Connecting(
-                    "Waiting for sender's temporary hotspot…",
+                    "Waiting for sender's temporary hotspot…".into(),
                 ));
                 match self.channel.recv(HOTSPOT_READY_WAIT_TIMEOUT).await? {
                     Signal::HotspotReady { hotspot_enc } => {

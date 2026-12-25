@@ -82,12 +82,12 @@ async fn run_send(
                 &app,
                 &request,
                 &ble_address,
-                Status::Rejected(Some("Declined by receiver")),
+                Status::Rejected(Some("Declined by receiver".into())),
             );
         }
         Err(error) => {
             warn!("Nearby send negotiation failed: {error}");
-            events::emit_send(&app, &request, &ble_address, Status::Failed(&error));
+            events::emit_send(&app, &request, &ble_address, Status::Failed(error));
         }
     }
 }
@@ -146,7 +146,7 @@ pub(super) async fn receive(app: &AppHandle, session: BtpSession) -> Result<(), 
             Ok(())
         }
         Err(error) => {
-            events::emit_receive(app, &request, Status::Failed(&error));
+            events::emit_receive(app, &request, Status::Failed(error.clone()));
             Err(error)
         }
     }
@@ -189,27 +189,25 @@ enum Payload {
 impl Transfer {
     async fn run(self, link: Link, _permit: OwnedMutexGuard<()>) {
         let Link { endpoint, password } = link;
-        self.emit(Status::Connecting(match &endpoint {
+        let message = match &endpoint {
             Endpoint::Lan(_) => "Connecting over local network…",
             Endpoint::Host(_) => "Waiting for peer to join hotspot…",
             Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
-        }));
+        };
+        self.emit(Status::Connecting(message.into()));
         let (lease, stream) = match endpoint.connect(&self.app).await {
             Ok(connected) => connected,
-            Err(error) => return self.emit(Status::Failed(&error)),
+            Err(error) => return self.emit(Status::Failed(error)),
         };
         let result = lease.wait(self.execute(stream, &password)).await;
         lease.close().await;
         match result {
-            Ok(()) => {
-                let message = self.completion_message();
-                self.emit(Status::Completed(message.as_deref()));
-            }
-            Err(error) => self.emit(Status::Failed(&error)),
+            Ok(()) => self.emit(Status::Completed(self.completion_message())),
+            Err(error) => self.emit(Status::Failed(error)),
         }
     }
 
-    fn emit(&self, status: Status<'_>) {
+    fn emit(&self, status: Status) {
         match &self.payload {
             Payload::Send { ble_address, .. } => {
                 events::emit_send(&self.app, &self.request, ble_address, status);

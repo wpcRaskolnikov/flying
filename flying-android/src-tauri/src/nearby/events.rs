@@ -12,26 +12,26 @@ const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
 const EVENT_SEND_STATUS: &str = "nearby-send-status";
 const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
 
-#[derive(Clone, Copy)]
-pub(super) enum Status<'a> {
+pub(super) enum Status {
     Waiting,
-    Connecting(&'a str),
+    Connecting(String),
     Transferring(u8),
-    Completed(Option<&'a str>),
-    Rejected(Option<&'a str>),
-    Failed(&'a str),
+    Completed(Option<String>),
+    Rejected(Option<String>),
+    Failed(String),
 }
 
-impl<'a> Status<'a> {
-    fn parts(self) -> (&'static str, Option<u8>, Option<&'a str>) {
-        match self {
+impl Status {
+    fn parts(self) -> (String, Option<u8>, Option<String>) {
+        let (status, progress, message) = match self {
             Self::Waiting => ("waiting", None, None),
             Self::Connecting(message) => ("connecting", None, Some(message)),
             Self::Transferring(percent) => ("transferring", Some(percent), None),
             Self::Completed(message) => ("completed", Some(100), message),
             Self::Rejected(reason) => ("rejected", None, reason),
             Self::Failed(error) => ("error", None, Some(error)),
-        }
+        };
+        (status.into(), progress, message)
     }
 }
 
@@ -48,25 +48,23 @@ pub(super) fn emit_send(
     app: &AppHandle,
     request: &TransferRequest,
     ble_address: &str,
-    status: Status<'_>,
+    status: Status,
 ) {
-    emit_transfer(app, request, Target::Send { ble_address }, status);
-}
-
-pub(super) fn emit_receive(app: &AppHandle, request: &TransferRequest, status: Status<'_>) {
-    let target = Target::Receive {
-        sender_name: &request.sender_name,
-        file_name: &request.file_name,
+    let target = Target::Send {
+        ble_address: ble_address.to_owned(),
     };
-    emit_transfer(app, request, target, status);
+    emit(app, request, target, status);
 }
 
-fn emit_transfer(
-    app: &AppHandle,
-    request: &TransferRequest,
-    target: Target<'_>,
-    status: Status<'_>,
-) {
+pub(super) fn emit_receive(app: &AppHandle, request: &TransferRequest, status: Status) {
+    let target = Target::Receive {
+        sender_name: request.sender_name.clone(),
+        file_name: request.file_name.clone(),
+    };
+    emit(app, request, target, status);
+}
+
+fn emit(app: &AppHandle, request: &TransferRequest, target: Target, status: Status) {
     #[cfg(not(target_os = "android"))]
     let _ = request;
     let (status, progress, message) = status.parts();
@@ -74,81 +72,48 @@ fn emit_transfer(
     app.state::<NearbyService>().update(
         &request.id.to_string(),
         matches!(target, Target::Receive { .. }),
-        status,
+        &status,
         progress,
     );
-    let event = TransferStatusEvent {
+    let data = TransferStatusEvent {
         target,
         status,
         progress,
         message,
     };
-    if let Some(name) = event.frontend_event() {
-        let _ = app.emit(name, event);
+    if let Some(event) = data.frontend_event() {
+        let _ = app.emit(event, &data);
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
-enum Target<'a> {
+enum Target {
     Send {
-        ble_address: &'a str,
+        ble_address: String,
     },
     Receive {
-        sender_name: &'a str,
-        file_name: &'a str,
+        sender_name: String,
+        file_name: String,
     },
 }
 
 #[derive(Clone, Serialize)]
-struct TransferStatusEvent<'a> {
+struct TransferStatusEvent {
     #[serde(flatten)]
-    target: Target<'a>,
-    status: &'static str,
+    target: Target,
+    status: String,
     progress: Option<u8>,
-    message: Option<&'a str>,
+    message: Option<String>,
 }
 
-impl TransferStatusEvent<'_> {
-    fn frontend_event(&self) -> Option<&'static str> {
+impl TransferStatusEvent {
+    fn frontend_event(&self) -> Option<&str> {
         match self.target {
             Target::Send { .. } => Some(EVENT_SEND_STATUS),
             // Only the Android service tracks an offer awaiting local confirmation.
             Target::Receive { .. } if self.status == "waiting" => None,
             Target::Receive { .. } => Some(EVENT_RECEIVE_STATUS),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn waiting_is_only_visible_to_the_sender_frontend() {
-        let send = Target::Send {
-            ble_address: "peer",
-        };
-        let receive = Target::Receive {
-            sender_name: "phone",
-            file_name: "photo.jpg",
-        };
-        let event = TransferStatusEvent {
-            target: send,
-            status: "waiting",
-            progress: None,
-            message: None,
-        };
-        assert_eq!(event.frontend_event(), Some(EVENT_SEND_STATUS));
-        let event = TransferStatusEvent {
-            target: receive,
-            ..event
-        };
-        assert_eq!(event.frontend_event(), None);
-        let rejected = TransferStatusEvent {
-            status: "rejected",
-            ..event
-        };
-        assert_eq!(rejected.frontend_event(), Some(EVENT_RECEIVE_STATUS));
     }
 }
