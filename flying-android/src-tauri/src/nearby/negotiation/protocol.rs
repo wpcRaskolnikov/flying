@@ -1,7 +1,6 @@
-use super::{BtpSession, WifiCapabilities};
+use super::{BtpSession, TransferRequest, WifiCapabilities};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use uuid::Uuid;
 
 const VERSION: u8 = 2;
 const ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,6 +47,18 @@ pub(super) enum Signal {
 }
 
 impl Signal {
+    pub(super) fn transfer_offer(request: &TransferRequest, x25519_pubkey: [u8; 32]) -> Self {
+        Self::TransferOffer {
+            request_id: request.request_id.into_bytes(),
+            sender_name: request.sender_name.clone(),
+            sender_os: request.sender_os.clone(),
+            file_name: request.file_name.clone(),
+            total_size: request.total_size,
+            is_folder: request.is_folder,
+            x25519_pubkey,
+        }
+    }
+
     fn encode(&self) -> Result<Vec<u8>, String> {
         postcard::to_allocvec(&(VERSION, self)).map_err(|e| e.to_string())
     }
@@ -63,29 +74,6 @@ impl Signal {
             return Err("Trailing bytes in Nearby signal".into());
         }
         Ok(msg)
-    }
-}
-
-pub struct Request {
-    pub request_id: Uuid,
-    pub sender_name: String,
-    pub sender_os: String,
-    pub file_name: String,
-    pub total_size: u64,
-    pub is_folder: bool,
-}
-
-impl Request {
-    pub(super) fn to_offer(&self, x25519_pubkey: [u8; 32]) -> Signal {
-        Signal::TransferOffer {
-            request_id: self.request_id.into_bytes(),
-            sender_name: self.sender_name.clone(),
-            sender_os: self.sender_os.clone(),
-            file_name: self.file_name.clone(),
-            total_size: self.total_size,
-            is_folder: self.is_folder,
-            x25519_pubkey,
-        }
     }
 }
 

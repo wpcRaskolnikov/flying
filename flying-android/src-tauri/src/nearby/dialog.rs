@@ -1,4 +1,4 @@
-use super::negotiation::{CONFIRM_TIMEOUT, TransferRequest};
+use super::TransferRequest;
 use humansize::{BINARY, format_size};
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -12,12 +12,7 @@ pub(super) fn confirm<'a>(
     app: &'a AppHandle,
     request: &TransferRequest,
 ) -> impl Future<Output = bool> + 'a {
-    let message = format_message(request);
-    async move {
-        tokio::time::timeout(CONFIRM_TIMEOUT, show_prompt(app, message))
-            .await
-            .unwrap_or(false)
-    }
+    show_prompt(app, format_message(request))
 }
 
 fn format_message(request: &TransferRequest) -> String {

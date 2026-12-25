@@ -36,7 +36,7 @@ impl Sender<'_> {
     async fn run(&self, channel: &mut Channel<'_, '_>) -> Result<Outcome, String> {
         let kx = KeyExchange::generate()?;
         channel
-            .send(&self.request.to_offer(kx.public_key()))
+            .send(&Signal::transfer_offer(self.request, kx.public_key()))
             .await?;
         self.reporter.waiting();
 

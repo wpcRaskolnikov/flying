@@ -1,6 +1,6 @@
 #[cfg(target_os = "android")]
 use super::android_service::NearbyService;
-use super::{ble::PeerRegistry, negotiation::TransferRequest, state::NearbyServiceState};
+use super::{TransferRequest, ble::PeerRegistry};
 use serde::Serialize;
 use std::sync::Mutex;
 #[cfg(target_os = "android")]
@@ -8,34 +8,17 @@ use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
 const EVENT_STATE_CHANGED: &str = "nearby-state-changed";
-const EVENT_AVAILABILITY_CHANGED: &str = "nearby-availability-changed";
-const EVENT_STOPPED: &str = "nearby-stopped";
 const EVENT_PEERS_UPDATED: &str = "nearby-peers-updated";
 const EVENT_SEND_STATUS: &str = "nearby-send-status";
 const EVENT_RECEIVE_STATUS: &str = "nearby-receive-status";
 
-pub(super) fn set_listening(app: &AppHandle, listening: bool) {
-    #[cfg(target_os = "android")]
-    app.state::<NearbyService>().set_listening(listening);
-    #[cfg(not(target_os = "android"))]
-    let _ = (app, listening);
-}
-
-pub(super) fn emit_availability_changed(app: &AppHandle) {
-    let _ = app.emit(EVENT_AVAILABILITY_CHANGED, ());
-}
-
-pub(super) fn emit_stopped(app: &AppHandle) {
-    let _ = app.emit(EVENT_STOPPED, ());
+pub(super) fn emit_state_changed(app: &AppHandle) {
+    let _ = app.emit(EVENT_STATE_CHANGED, ());
 }
 
 pub(super) fn emit_peers(app: &AppHandle, peers: &Mutex<PeerRegistry>) {
     let snapshot = peers.lock().unwrap().snapshot();
     let _ = app.emit(EVENT_PEERS_UPDATED, snapshot);
-}
-
-pub(super) fn emit_state_changed(app: &AppHandle, state: &NearbyServiceState) {
-    let _ = app.emit(EVENT_STATE_CHANGED, state);
 }
 
 pub(super) struct TransferReporter {

@@ -21,27 +21,28 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(target_os = "android")]
 use tauri_plugin_ble::PermissionState;
+use uuid::Uuid;
+
+struct TransferRequest {
+    request_id: Uuid,
+    sender_name: String,
+    sender_os: String,
+    file_name: String,
+    total_size: u64,
+    is_folder: bool,
+}
 
 pub fn setup(app: &AppHandle) {
     let state = Arc::new(NearbyState::new(app));
     app.manage(state.clone());
 
-    #[cfg(desktop)]
-    {
-        let app = app.clone();
-        let running = state.discovery.subscribe();
-        tauri::async_runtime::spawn(async move {
-            app.state::<ScanVisibility>()
-                .watch_windows(&app, running)
-                .await;
-        });
-    }
+    #[cfg(target_os = "android")]
+    android_service::monitor(app, state.subscribe());
+
+    app.state::<ScanVisibility>().monitor(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        state
-            .discovery
-            .watch_recovery(&app, &state.coordinator)
-            .await;
+        state.monitor_recovery(&app).await;
     });
 }
 
@@ -58,7 +59,7 @@ pub async fn nearby_start(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    let result = state.discovery.set_enabled(&app, true).await;
+    let result = state.set_enabled(&app, true).await;
     state.finish_config_change(&app, result).await
 }
 
@@ -67,7 +68,7 @@ pub async fn nearby_stop(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    let result = state.discovery.set_enabled(&app, false).await;
+    let result = state.set_enabled(&app, false).await;
     state.finish_config_change(&app, result).await
 }
 
@@ -78,10 +79,7 @@ pub async fn update_nearby_config(
     device_name: Option<String>,
     enabled: Option<bool>,
 ) -> Result<NearbyServiceState, String> {
-    let result = state
-        .discovery
-        .update_config(&app, device_name, enabled)
-        .await;
+    let result = state.update_config(&app, device_name, enabled).await;
 
     state.finish_config_change(&app, result).await
 }
@@ -118,9 +116,8 @@ pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> 
 #[tauri::command]
 pub async fn nearby_send_to_peer(
     app: AppHandle,
-    state: State<'_, Arc<NearbyState>>,
     ble_address: String,
     file_uri: String,
 ) -> Result<String, String> {
-    transfer::send_to_peer(app, &state, ble_address, file_uri).await
+    negotiation::send(app, ble_address, file_uri).await
 }

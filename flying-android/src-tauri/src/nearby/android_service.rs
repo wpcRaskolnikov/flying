@@ -1,5 +1,5 @@
 //! Android process protection for Nearby. No transfer data goes through the service.
-use super::{ScanVisibility, nearby_stop};
+use super::nearby_stop;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{
@@ -10,7 +10,7 @@ use tauri::{
 use tokio::sync::watch;
 use tracing::warn;
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Serialize)]
 struct Snapshot {
     listening: bool,
     transfer: Option<Transfer>,
@@ -27,33 +27,22 @@ struct Transfer {
 
 // Nearby admits one transfer at a time. Turning off discovery shouldn't interrupt
 // a transfer that's already using Wi-Fi, nor should its completion restart BLE.
+#[derive(Default)]
 pub struct NearbyService {
-    updates: watch::Sender<Snapshot>,
+    transfer: watch::Sender<Option<Transfer>>,
     cancel: watch::Sender<()>,
 }
 
 impl NearbyService {
-    fn new() -> (Self, watch::Receiver<Snapshot>) {
-        let (updates, rx) = watch::channel(Snapshot::default());
-        let (cancel, _) = watch::channel(());
-        (Self { updates, cancel }, rx)
-    }
-
-    pub fn set_listening(&self, listening: bool) {
-        self.updates.send_modify(|s| s.listening = listening);
-    }
-
     pub fn update(&self, id: &str, receiving: bool, status: &str, progress: Option<u8>) {
-        self.updates.send_modify(|s| {
-            s.transfer = match status {
-                "connecting" | "waiting" | "transferring" => Some(Transfer {
-                    request_id: id.into(),
-                    receiving,
-                    waiting: status == "waiting",
-                    progress,
-                }),
-                _ => None,
-            };
+        self.transfer.send_replace(match status {
+            "connecting" | "waiting" | "transferring" => Some(Transfer {
+                request_id: id.into(),
+                receiving,
+                waiting: status == "waiting",
+                progress,
+            }),
+            _ => None,
         });
     }
 
@@ -63,8 +52,7 @@ impl NearbyService {
 
     fn cancel_transfer(&self, id: &str) {
         // An action from a previous notification must not cancel a later transfer.
-        let state = self.updates.borrow();
-        if let Some(transfer) = &state.transfer
+        if let Some(transfer) = self.transfer.borrow().as_ref()
             && transfer.request_id == id
             && transfer.progress.is_some()
         {
@@ -119,7 +107,6 @@ pub async fn open_background_settings(app: &AppHandle) -> Result<(), String> {
 enum Action {
     Stop,
     Cancel { request_id: String },
-    Visibility { visible: bool },
 }
 
 pub fn init() -> TauriPlugin<Wry> {
@@ -127,54 +114,64 @@ pub fn init() -> TauriPlugin<Wry> {
         .setup(|app, api| {
             let handle =
                 api.register_android_plugin("com.wpc.flying_android", "NearbyServicePlugin")?;
-            let (service, mut updates) = NearbyService::new();
-            app.manage(service);
-            app.manage(Bridge(handle.clone()));
-            let app = app.clone();
-            let actions = Channel::<()>::new(move |body| {
-                if let InvokeResponseBody::Json(data) = body {
-                    match serde_json::from_str::<Action>(&data)? {
-                        Action::Stop => {
-                            let app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) = nearby_stop(app.clone(), app.state()).await {
-                                    warn!("Failed to stop Nearby from notification: {e}");
-                                }
-                            });
-                        }
-                        Action::Cancel { request_id } => {
-                            app.state::<NearbyService>().cancel_transfer(&request_id)
-                        }
-                        Action::Visibility { visible } => {
-                            app.state::<ScanVisibility>().set(visible);
-                        }
-                    }
-                }
-                Ok(())
-            });
-            // Never wait for the Android main thread during Tauri startup. The watch
-            // channel retains the latest state until the native callback is registered.
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = handle
-                    .run_mobile_plugin_async::<()>("configure", json!({ "handler": actions }))
-                    .await
-                {
-                    warn!("Could not configure Nearby foreground service: {e}");
-                    return;
-                }
-                while updates.changed().await.is_ok() {
-                    let snapshot = updates.borrow_and_update().clone();
-                    if let Err(e) = handle
-                        .run_mobile_plugin_async::<()>("update", snapshot)
-                        .await
-                    {
-                        warn!("Nearby foreground service update failed: {e}");
-                    }
-                }
-            });
+            app.manage(NearbyService::default());
+            app.manage(Bridge(handle));
             Ok(())
         })
         .build()
+}
+
+pub(super) fn monitor(app: &AppHandle, mut running: watch::Receiver<bool>) {
+    let handle = app.state::<Bridge>().0.clone();
+    let mut transfer = app.state::<NearbyService>().transfer.subscribe();
+    let app = app.clone();
+    let actions = Channel::<()>::new(move |body| {
+        if let InvokeResponseBody::Json(data) = body {
+            match serde_json::from_str::<Action>(&data)? {
+                Action::Stop => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = nearby_stop(app.clone(), app.state()).await {
+                            warn!("Failed to stop Nearby from notification: {e}");
+                        }
+                    });
+                }
+                Action::Cancel { request_id } => {
+                    app.state::<NearbyService>().cancel_transfer(&request_id)
+                }
+            }
+        }
+        Ok(())
+    });
+    // Configure asynchronously, then publish the latest state even if it changed during startup.
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = handle
+            .run_mobile_plugin_async::<()>("configure", json!({ "handler": actions }))
+            .await
+        {
+            warn!("Could not configure Nearby foreground service: {e}");
+            return;
+        }
+        loop {
+            let snapshot = Snapshot {
+                listening: *running.borrow_and_update(),
+                transfer: transfer.borrow_and_update().clone(),
+            };
+            if let Err(e) = handle
+                .run_mobile_plugin_async::<()>("update", snapshot)
+                .await
+            {
+                warn!("Nearby foreground service update failed: {e}");
+            }
+            let changed = tokio::select! {
+                result = running.changed() => result,
+                result = transfer.changed() => result,
+            };
+            if changed.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 pub async fn request_notifications(app: &AppHandle) {

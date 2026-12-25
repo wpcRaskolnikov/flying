@@ -31,8 +31,20 @@ function nearbyEnabledSetting() {
 
   // Android can stop discovery from the notification without a frontend command.
   base.onMount = (setEnabled) => {
-    const unlisten = listen("nearby-stopped", () => setEnabled(false));
+    let revision = 0;
+    const unlisten = listen("nearby-state-changed", async () => {
+      const request = ++revision;
+      try {
+        const { enabled } = await invoke<{ enabled: boolean }>("nearby_get_state");
+        if (request === revision && getDefaultStore().get(base) !== enabled) {
+          await setEnabled(enabled);
+        }
+      } catch (error) {
+        console.error("Failed to sync Nearby setting:", error);
+      }
+    });
     return () => {
+      revision++;
       unlisten.then((stop) => stop());
     };
   };

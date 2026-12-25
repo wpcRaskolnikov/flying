@@ -27,22 +27,18 @@ export function useNearby() {
     }
   });
 
-  const applyState = useCallback(({ peers, ...status }: NearbyServiceState) => {
-    revision.current++;
-    setStatus(status);
-    setPeers(peers);
-  }, []);
 
   const refreshState = useCallback(async () => {
     const request = ++revision.current;
     try {
-      const state = await invoke<NearbyServiceState>("nearby_get_state");
-      // A newer refresh or a command event supersedes this snapshot.
-      if (request === revision.current) applyState(state);
+      const { peers, ...status } = await invoke<NearbyServiceState>("nearby_get_state");
+      if (request !== revision.current) return;
+      setStatus(status);
+      setPeers(peers);
     } catch (error) {
       console.error("Failed to fetch nearby state:", error);
     }
-  }, [applyState]);
+  }, []);
 
   const { pending: starting, run: startNearby } = useAsyncAction(async () => {
     try {
@@ -77,9 +73,7 @@ export function useNearby() {
       });
     }
 
-    subscribe("nearby-state-changed", applyState);
-    subscribe("nearby-stopped", refreshState);
-    subscribe("nearby-availability-changed", refreshState);
+    subscribe("nearby-state-changed", refreshState);
     subscribe<NearbyPeer[]>("nearby-peers-updated", setPeers);
     subscribe<SendStatusEvent>("nearby-send-status", ({ bleAddress, ...transfer }) => {
       setTransfers((prev) => ({ ...prev, [bleAddress]: transfer }));
@@ -104,7 +98,7 @@ export function useNearby() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [applyState, refreshState, showSnackbar]);
+  }, [refreshState, showSnackbar]);
 
   return { isAndroid, status, peers, transfers, sendToPeer, starting, startNearby, refreshState };
 }

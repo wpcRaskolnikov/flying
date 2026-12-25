@@ -1,7 +1,7 @@
 use super::{
-    BtpSession, Channel, Endpoint, HOTSPOT_READY_WAIT_TIMEOUT, Host, KeyExchange, LanServer, Link,
-    POST_LAN_TIMEOUT, Secrets, Signal, TransferReporter, TransferRequest, WifiCapabilities,
-    select_host, start_host,
+    BtpSession, CONFIRM_TIMEOUT, Channel, Endpoint, HOTSPOT_READY_WAIT_TIMEOUT, Host, KeyExchange,
+    LanServer, Link, POST_LAN_TIMEOUT, Secrets, Signal, TransferReporter, TransferRequest,
+    WifiCapabilities, select_host, start_host,
 };
 use tauri::AppHandle;
 use tauri_plugin_os::platform;
@@ -48,8 +48,15 @@ impl<'s, 'b> Offer<'s, 'b> {
         &self.request
     }
 
-    pub async fn wait<F: Future>(&mut self, future: F) -> Result<F::Output, String> {
-        self.channel.wait(future).await
+    pub async fn wait_for_confirmation(
+        &mut self,
+        confirmation: impl Future<Output = bool>,
+    ) -> Result<bool, String> {
+        let decision = self
+            .channel
+            .wait(tokio::time::timeout(CONFIRM_TIMEOUT, confirmation))
+            .await?;
+        Ok(decision.unwrap_or(false))
     }
 
     pub async fn decline(mut self, reason: Option<&str>) {

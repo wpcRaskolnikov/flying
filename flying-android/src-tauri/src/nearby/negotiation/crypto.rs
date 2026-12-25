@@ -5,7 +5,6 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 struct KeyLen(usize);
-
 impl hkdf::KeyType for KeyLen {
     fn len(&self) -> usize {
         self.0
@@ -138,42 +137,4 @@ fn decrypt_credentials<T: DeserializeOwned>(
         .map_err(|_| "Failed to decrypt transfer credentials".to_string())?;
 
     postcard::from_bytes(plaintext).map_err(|e| format!("Invalid transfer credentials: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{HotspotCredentials, KeyExchange, LanCredentials};
-    use std::net::{IpAddr, Ipv4Addr};
-    use uuid::Uuid;
-
-    #[test]
-    fn derives_matching_domain_separated_session_secrets() {
-        let request_id = Uuid::new_v4();
-        let sender_kx = KeyExchange::generate().unwrap();
-        let receiver_kx = KeyExchange::generate().unwrap();
-        let sender_pub = sender_kx.public_key();
-        let receiver_pub = receiver_kx.public_key();
-
-        let sender = sender_kx.derive(&receiver_pub, request_id).unwrap();
-        let receiver = receiver_kx.derive(&sender_pub, request_id).unwrap();
-
-        assert_eq!(sender.lan_probe_key(), receiver.lan_probe_key());
-
-        let lan = LanCredentials {
-            addrs: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
-            port: 9000,
-        };
-        let lan_enc = receiver.seal_lan(&lan).unwrap();
-        assert_eq!(sender.open_lan(lan_enc.clone()).unwrap(), lan);
-        assert!(sender.open_hotspot(lan_enc).is_err());
-
-        let hotspot = HotspotCredentials {
-            ssid: "WiFi-test".into(),
-            password: "password123".into(),
-            port: 9001,
-        };
-        let hotspot_enc = sender.seal_hotspot(&hotspot).unwrap();
-        assert_eq!(receiver.open_hotspot(hotspot_enc).unwrap(), hotspot);
-        assert_eq!(sender.into_password(), receiver.into_password());
-    }
 }

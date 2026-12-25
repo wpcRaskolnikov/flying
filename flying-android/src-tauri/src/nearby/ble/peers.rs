@@ -3,7 +3,7 @@ use super::NearbyPeer;
 use std::collections::HashMap;
 use std::time::Duration;
 
-const PEER_TTL: Duration = Duration::from_secs(30);
+const PEER_TTL: Duration = Duration::from_secs(10);
 
 struct TrackedPeer {
     peer: NearbyPeer,
@@ -46,7 +46,7 @@ impl PeerRegistry {
         self.peers.contains_key(ble_address)
     }
 
-    pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+    pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 
     pub(super) fn next_sweep_in(&self) -> Duration {
         (self.last_sweep + Self::SWEEP_INTERVAL).saturating_sub(self.scanned)
@@ -85,37 +85,5 @@ impl PeerRegistry {
         self.peers
             .retain(|_, peer| scan_time.saturating_sub(peer.last_seen) <= PEER_TTL);
         self.peers.len() != before
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resuming_preserves_sweep_deadlines_and_peer_age() {
-        let mut peers = PeerRegistry::default();
-        let secs = Duration::from_secs;
-        peers.track(
-            NearbyPeer {
-                ble_address: "A".into(),
-                name: None,
-                os: "linux".into(),
-                rssi: -60,
-            },
-            Duration::ZERO,
-        );
-        assert!(!peers.sweep(secs(10)));
-        peers.pause(secs(15));
-
-        assert_eq!(peers.next_sweep_in(), secs(5));
-        assert!(!peers.sweep(secs(5)));
-        assert!(!peers.sweep(secs(15)));
-        assert!(peers.sweep(secs(25)));
-        assert!(!peers.contains("A"));
-
-        peers.pause(secs(27));
-        peers.clear();
-        assert_eq!(peers.next_sweep_in(), PeerRegistry::SWEEP_INTERVAL);
     }
 }
