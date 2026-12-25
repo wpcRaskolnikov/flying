@@ -54,7 +54,7 @@ fn select_host(
     }
 }
 
-async fn wait_ack(channel: &mut Channel<'_>) -> Result<(), String> {
+async fn wait_ack(channel: &mut Channel) -> Result<(), String> {
     match channel.recv(ACK_TIMEOUT).await? {
         Signal::Ack => Ok(()),
         Signal::Failed { reason } => Err(reason),
@@ -62,14 +62,14 @@ async fn wait_ack(channel: &mut Channel<'_>) -> Result<(), String> {
     }
 }
 
-async fn notify_failure(channel: &mut Channel<'_>, reason: &str) {
+async fn notify_failure(channel: &mut Channel, reason: &str) {
     let failure = Signal::Failed {
         reason: reason.into(),
     };
     let _ = channel.send(failure).await;
 }
 
-async fn report_err<T>(channel: &mut Channel<'_>, result: Result<T, String>) -> Result<T, String> {
+async fn report_err<T>(channel: &mut Channel, result: Result<T, String>) -> Result<T, String> {
     if let Err(error) = &result {
         notify_failure(channel, error).await;
     }
@@ -78,7 +78,7 @@ async fn report_err<T>(channel: &mut Channel<'_>, result: Result<T, String>) -> 
 
 async fn start_hotspot(
     app: &AppHandle,
-    channel: &mut Channel<'_>,
+    channel: &mut Channel,
     secrets: &Secrets,
 ) -> Result<Endpoint, String> {
     let setup = channel
@@ -98,7 +98,7 @@ async fn start_hotspot(
 }
 
 async fn join_hotspot(
-    channel: &mut Channel<'_>,
+    channel: &mut Channel,
     secrets: &Secrets,
     encrypted: Vec<u8>,
 ) -> Result<Endpoint, String> {

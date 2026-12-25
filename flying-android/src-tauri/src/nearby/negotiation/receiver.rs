@@ -22,21 +22,21 @@ const LAN_OUTCOME_TIMEOUT: Duration = LAN_PROBE_TIMEOUT
     .saturating_add(PREPARE_TIMEOUT)
     .saturating_add(Duration::from_secs(15));
 
-pub struct Receiver<'a> {
+pub struct Receiver {
     app: AppHandle,
-    channel: Channel<'a>,
+    channel: Channel,
     request: TransferRequest,
     peer_public: [u8; 32],
 }
 
-impl<'a> Receiver<'a> {
+impl Receiver {
     fn emit(&self, status: Status<'_>) {
         events::emit_receive(&self.app, &self.request, status);
     }
 
-    pub async fn accept(app: &AppHandle, session: BtpSession<'a>) -> Result<Self, String> {
+    pub async fn accept(app: &AppHandle, session: BtpSession) -> Result<Self, String> {
         async fn recv_request(
-            channel: &mut Channel<'_>,
+            channel: &mut Channel,
         ) -> Result<(TransferRequest, [u8; 32]), String> {
             match channel.recv(REQUEST_TIMEOUT).await? {
                 Signal::Failed { reason } => Err(reason),

@@ -22,7 +22,7 @@ const HOTSPOT_DECISION_TIMEOUT: Duration =
 #[must_use = "Call close().await to disconnect the BLE session"]
 pub struct Sender {
     app: AppHandle,
-    channel: Channel<'static>,
+    channel: Channel,
     address: String,
     request: TransferRequest,
 }

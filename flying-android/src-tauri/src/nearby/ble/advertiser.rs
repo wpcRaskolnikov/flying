@@ -1,9 +1,11 @@
 use super::{BtpSession, NICKNAME_BYTES, profile};
+use std::sync::Arc;
 use tauri::AppHandle;
 use tauri_plugin_ble::{BleExt, BlePeripheral, PeripheralOptions, PermissionState};
+use tokio::sync::Mutex;
 
 pub struct Advertiser {
-    server: BlePeripheral,
+    server: Arc<Mutex<BlePeripheral>>,
 }
 
 impl Advertiser {
@@ -47,7 +49,9 @@ impl Advertiser {
             .start_peripheral(Self::peripheral_options(device_name))
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Self { server })
+        Ok(Self {
+            server: Arc::new(Mutex::new(server)),
+        })
     }
 
     fn peripheral_options(device_name: &str) -> PeripheralOptions {
@@ -81,11 +85,15 @@ impl Advertiser {
         }
     }
 
-    pub async fn accept(&mut self) -> Result<Option<BtpSession<'_>>, String> {
-        BtpSession::accept(&mut self.server).await
+    pub async fn accept(&mut self) -> Result<Option<BtpSession>, String> {
+        let server = Arc::clone(&self.server).lock_owned().await;
+        BtpSession::accept(server).await
     }
 
     pub async fn stop(self) -> Result<(), String> {
-        self.server.stop().await.map_err(|e| e.to_string())
+        let server = Arc::try_unwrap(self.server)
+            .map_err(|_| "BLE peripheral is still in use")?
+            .into_inner();
+        server.stop().await.map_err(|e| e.to_string())
     }
 }

@@ -106,7 +106,7 @@ async fn negotiate_send(
     result
 }
 
-pub(super) async fn receive(app: &AppHandle, session: BtpSession<'_>) -> Result<(), String> {
+pub(super) async fn receive(app: &AppHandle, session: BtpSession) -> Result<(), String> {
     let state = app.state::<Arc<NearbyState>>();
     let receiver = Receiver::accept(app, session).await?;
 

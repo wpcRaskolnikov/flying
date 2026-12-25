@@ -49,10 +49,10 @@ impl Signal {
     }
 }
 
-pub(super) struct Channel<'a>(BtpSession<'a>);
+pub(super) struct Channel(BtpSession);
 
-impl<'a> Channel<'a> {
-    pub fn new(session: BtpSession<'a>) -> Self {
+impl Channel {
+    pub fn new(session: BtpSession) -> Self {
         Self(session)
     }
 

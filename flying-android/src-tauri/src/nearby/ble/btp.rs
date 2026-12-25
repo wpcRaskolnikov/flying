@@ -3,21 +3,21 @@ use rs_matter_transport::network::{BtAddr, MAX_RX_PACKET_SIZE, btp::Btp};
 use std::time::Duration;
 use tauri::AppHandle;
 use tauri_plugin_ble::{BleConnection, BleExt, BlePeripheral, PeripheralEvent};
-use tokio::time::timeout;
+use tokio::{sync::OwnedMutexGuard, time::timeout};
 
 const PEER: BtAddr = BtAddr([0, 0, 0, 0, 0, 1]);
 const GATT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const BTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-enum Gatt<'a> {
+enum Gatt {
     Client(BleConnection),
     Server {
-        server: &'a mut BlePeripheral,
+        server: OwnedMutexGuard<BlePeripheral>,
         mtu: Option<u16>,
     },
 }
 
-impl Gatt<'_> {
+impl Gatt {
     fn mtu(&self) -> Option<u16> {
         match self {
             Self::Client(link) => Some(link.mtu()),
@@ -68,12 +68,12 @@ impl Gatt<'_> {
     }
 }
 
-pub struct Session<'a> {
-    gatt: Gatt<'a>,
+pub struct Session {
+    gatt: Gatt,
     btp: Btp,
 }
 
-impl Session<'static> {
+impl Session {
     pub async fn connect(app: &AppHandle, address: &str) -> Result<Self, String> {
         let link = timeout(GATT_CONNECT_TIMEOUT, app.ble().connect(address, profile()))
             .await
@@ -86,10 +86,8 @@ impl Session<'static> {
         }
         Ok(session)
     }
-}
 
-impl<'a> Session<'a> {
-    fn new(gatt: Gatt<'a>) -> Self {
+    fn new(gatt: Gatt) -> Self {
         let btp = Btp::new();
         if matches!(gatt, Gatt::Client(_)) {
             btp.set_initiator(true);
@@ -97,7 +95,9 @@ impl<'a> Session<'a> {
         Self { gatt, btp }
     }
 
-    pub(super) async fn accept(server: &'a mut BlePeripheral) -> Result<Option<Self>, String> {
+    pub(super) async fn accept(
+        mut server: OwnedMutexGuard<BlePeripheral>,
+    ) -> Result<Option<Self>, String> {
         while let Some(event) = server.recv().await {
             if matches!(event, PeripheralEvent::Connected) {
                 let mut session = Self::new(Gatt::Server { server, mtu: None });
