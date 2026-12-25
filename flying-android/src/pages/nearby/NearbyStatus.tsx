@@ -28,7 +28,7 @@ export default function NearbyStatus({ isAndroid, status: serviceState, starting
 
   const handleOpenBackgroundSettings = async () => {
     try {
-      await invoke("nearby_open_background_settings");
+      await invoke("open_background_settings");
       setBatteryTipsOpen(false);
     } catch (error) {
       showSnackbar(`Failed to open app settings: ${error}`, "error");
@@ -37,7 +37,7 @@ export default function NearbyStatus({ isAndroid, status: serviceState, starting
 
   const handleOpenOverlaySettings = useCallback(async () => {
     try {
-      await invoke("nearby_open_overlay_settings");
+      await invoke("open_overlay_settings");
       await onRefresh();
     } catch (error) {
       showSnackbar(`Failed to open overlay settings: ${error}`, "error");

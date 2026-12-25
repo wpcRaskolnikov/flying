@@ -1,5 +1,6 @@
 #[cfg(not(target_os = "android"))]
 use tauri::Manager;
+#[cfg(not(target_os = "android"))]
 use tauri_plugin_store::StoreExt;
 
 use serde::{Deserialize, Serialize};
@@ -63,16 +64,19 @@ impl ConnectionConfig {
     }
 }
 
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub fn get_default_folder(_app: tauri::AppHandle) -> Result<String, String> {
+    Ok("/storage/emulated/0/Download".into())
+}
+
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 pub fn get_default_folder(app: tauri::AppHandle) -> Result<String, String> {
     let store = app
         .store("settings.json")
         .map_err(|e| format!("Failed to load store: {}", e))?;
 
-    #[cfg(target_os = "android")]
-    let path = "/storage/emulated/0/Download".to_string();
-
-    #[cfg(not(target_os = "android"))]
     let path = match store.get("default_folder_path") {
         Some(json_val) => json_val.as_str().unwrap_or("").to_string(),
         None => app

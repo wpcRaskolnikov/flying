@@ -9,8 +9,6 @@ mod negotiation;
 mod state;
 mod transfer;
 
-#[cfg(target_os = "android")]
-pub(super) use android_service::init as init_android_service;
 pub(crate) use discovery::ScanVisibility;
 use models::TransferRequest;
 pub use models::{NearbyPeer, NearbyServiceState};
@@ -18,6 +16,9 @@ pub use state::NearbyState;
 
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
+
+#[cfg(target_os = "android")]
+pub(super) use android_service::init as init_android_service;
 #[cfg(target_os = "android")]
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(target_os = "android")]
@@ -62,7 +63,7 @@ pub async fn nearby_stop(
 }
 
 #[tauri::command]
-pub async fn update_nearby_config(
+pub async fn nearby_set_device_name(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
     device_name: String,
@@ -70,13 +71,10 @@ pub async fn update_nearby_config(
     state.set_device_name(&app, &device_name).await
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-pub async fn nearby_open_background_settings(app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    android_service::open_background_settings(&app).await?;
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
-    Ok(())
+pub async fn open_background_settings(app: AppHandle) -> Result<(), String> {
+    android_service::open_background_settings(&app).await
 }
 
 #[cfg(target_os = "android")]
@@ -87,15 +85,13 @@ async fn overlay_granted(app: &AppHandle) -> bool {
     )
 }
 
+#[cfg(target_os = "android")]
 #[tauri::command]
-pub async fn nearby_open_overlay_settings(app: AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "android")]
+pub async fn open_overlay_settings(app: AppHandle) -> Result<(), String> {
     app.android_overlay()
         .request_permissions()
         .await
         .map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
     Ok(())
 }
 
@@ -104,6 +100,6 @@ pub async fn nearby_send_to_peer(
     app: AppHandle,
     ble_address: String,
     file_uri: String,
-) -> Result<String, String> {
+) -> Result<(), String> {
     transfer::send(app, ble_address, file_uri).await
 }

@@ -1,6 +1,5 @@
 use super::{PeerRegistry, SERVICE};
 use std::sync::{Arc, Mutex};
-
 use tauri::AppHandle;
 use tauri_plugin_ble::{BleExt, BleScan};
 use tokio::time::{Instant, Interval, interval_at};

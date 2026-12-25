@@ -52,7 +52,7 @@ export function useNearby() {
   const sendToPeer = useCallback(
     async (bleAddress: string, fileUri: string) => {
       try {
-        await invoke<string>("nearby_send_to_peer", { bleAddress, fileUri });
+        await invoke<void>("nearby_send_to_peer", { bleAddress, fileUri });
       } catch (error) {
         showSnackbar(`Nearby send failed: ${error}`, "error");
       }

@@ -65,7 +65,7 @@ function deviceNicknameSetting() {
   const base = atom(initialName);
 
   async function saveNickname(deviceName: string) {
-    const state = await invoke<{ deviceName: string }>("update_nearby_config", { deviceName });
+    const state = await invoke<{ deviceName: string }>("nearby_set_device_name", { deviceName });
     await settingsStore.set(key, state.deviceName);
     return state.deviceName;
   }

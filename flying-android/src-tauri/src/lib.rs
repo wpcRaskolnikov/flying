@@ -81,10 +81,12 @@ pub fn run() {
             nearby::nearby_get_state,
             nearby::nearby_start,
             nearby::nearby_stop,
-            nearby::update_nearby_config,
+            nearby::nearby_set_device_name,
             nearby::nearby_send_to_peer,
-            nearby::nearby_open_overlay_settings,
-            nearby::nearby_open_background_settings,
+            #[cfg(target_os = "android")]
+            nearby::open_overlay_settings,
+            #[cfg(target_os = "android")]
+            nearby::open_background_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

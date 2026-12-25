@@ -11,7 +11,7 @@ use super::{
 use flying::metadata::{Metadata, Type};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager as _};
+use tauri::{AppHandle, Manager};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
 use tauri_plugin_os::platform;
@@ -24,8 +24,8 @@ pub(super) async fn send(
     app: AppHandle,
     ble_address: String,
     file_uri: String,
-) -> Result<String, String> {
-    let state = Arc::clone(app.state::<Arc<NearbyState>>().inner());
+) -> Result<(), String> {
+    let state = app.state::<Arc<NearbyState>>();
     if !state.is_running() {
         return Err("Nearby discovery is not running".into());
     }
@@ -38,34 +38,25 @@ pub(super) async fn send(
     }
 
     let (source, request) = prepare_send(&app, file_uri, state.device_name()).await?;
-    let request_id = request.id.to_string();
-    let negotiation = state.coordinator.acquire_negotiation().await;
+    events::emit_send(
+        &app,
+        &request,
+        &ble_address,
+        Status::Connecting("Preparing connection…".into()),
+    );
 
-    tauri::async_runtime::spawn(run_send(
-        app,
-        state,
-        permit,
-        negotiation,
-        ble_address,
-        request,
-        source,
-    ));
-    Ok(request_id)
+    tauri::async_runtime::spawn(run_send(app, permit, ble_address, request, source));
+    Ok(())
 }
 
 async fn run_send(
     app: AppHandle,
-    state: Arc<NearbyState>,
     permit: OwnedMutexGuard<()>,
-    negotiation: OwnedMutexGuard<()>,
     ble_address: String,
     request: TransferRequest,
     source: SendSource,
 ) {
-    let decision = negotiate_send(&app, &state, &ble_address, &request).await;
-    drop(negotiation);
-
-    match decision {
+    match negotiate_send(&app, &ble_address, &request).await {
         Ok(Decision::Accepted(link)) => {
             let transfer = Transfer {
                 app,
@@ -94,10 +85,11 @@ async fn run_send(
 
 async fn negotiate_send(
     app: &AppHandle,
-    state: &NearbyState,
     ble_address: &str,
     request: &TransferRequest,
 ) -> Result<Decision, String> {
+    let state = app.state::<Arc<NearbyState>>();
+    let _negotiation = state.coordinator.acquire_negotiation().await;
     let mut sender = state
         .while_running(Sender::connect(app, ble_address, request))
         .await?;
