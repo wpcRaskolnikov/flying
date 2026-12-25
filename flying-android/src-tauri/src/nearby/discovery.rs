@@ -1,7 +1,7 @@
 use super::{
     NearbyState,
     ble::{Advertiser, Scanner},
-    events, negotiation,
+    events, transfer,
 };
 use std::sync::Arc;
 
@@ -22,10 +22,6 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) async fn stop(self) -> Result<(), String> {
         self.cancel.cancel();
-        self.wait().await
-    }
-
-    pub(super) async fn wait(self) -> Result<(), String> {
         self.task.await.map_err(|e| e.to_string())?
     }
 }
@@ -85,7 +81,7 @@ impl Discovery {
                     continue;
                 }
             };
-            if let Err(error) = negotiation::receive(&self.app, session).await {
+            if let Err(error) = transfer::receive(&self.app, session).await {
                 warn!("Nearby BTP session ended: {error}");
             }
         }

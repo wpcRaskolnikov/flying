@@ -1,97 +1,243 @@
 #[cfg(target_os = "android")]
 use super::android_service::NearbyService;
-use super::{TransferRequest, events, link::Endpoint, models::Link};
+use super::{
+    NearbyState, TransferRequest,
+    ble::BtpSession,
+    events::{self, Status},
+    link::Endpoint,
+    models::Link,
+    negotiation::{Decision, Receiver, Sender},
+};
 use flying::metadata::{Metadata, Type};
 use std::path::PathBuf;
-use tauri::AppHandle;
-#[cfg(target_os = "android")]
-use tauri::Manager;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager as _};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
 use tauri_plugin_os::platform;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
+use tracing::warn;
 use uuid::Uuid;
 
-pub(super) struct PreparedTransfer(Payload);
+pub(super) async fn send(
+    app: AppHandle,
+    ble_address: String,
+    file_uri: String,
+) -> Result<String, String> {
+    let state = Arc::clone(app.state::<Arc<NearbyState>>().inner());
+    if !state.is_running() {
+        return Err("Nearby discovery is not running".into());
+    }
+    let permit = state
+        .coordinator
+        .try_acquire_transfer()
+        .ok_or_else(|| "Another Nearby transfer is in progress".to_string())?;
+    if !state.has_peer(&ble_address) {
+        return Err("Nearby peer not found".into());
+    }
 
-pub(super) async fn prepare_send(
+    let (source, request) = prepare_send(&app, file_uri, state.device_name()).await?;
+    let request_id = request.id.to_string();
+    let negotiation = state.coordinator.acquire_negotiation().await;
+
+    tauri::async_runtime::spawn(run_send(
+        app,
+        state,
+        permit,
+        negotiation,
+        ble_address,
+        request,
+        source,
+    ));
+    Ok(request_id)
+}
+
+async fn run_send(
+    app: AppHandle,
+    state: Arc<NearbyState>,
+    permit: OwnedMutexGuard<()>,
+    negotiation: OwnedMutexGuard<()>,
+    ble_address: String,
+    request: TransferRequest,
+    source: SendSource,
+) {
+    let decision = negotiate_send(&app, &state, &ble_address, &request).await;
+    drop(negotiation);
+
+    match decision {
+        Ok(Decision::Accepted(link)) => {
+            let transfer = Transfer {
+                app,
+                request,
+                payload: Payload::Send {
+                    source,
+                    ble_address,
+                },
+            };
+            transfer.run(link, permit).await;
+        }
+        Ok(Decision::Declined) => {
+            events::emit_send(
+                &app,
+                &request,
+                &ble_address,
+                Status::Rejected(Some("Declined by receiver")),
+            );
+        }
+        Err(error) => {
+            warn!("Nearby send negotiation failed: {error}");
+            events::emit_send(&app, &request, &ble_address, Status::Failed(&error));
+        }
+    }
+}
+
+async fn negotiate_send(
+    app: &AppHandle,
+    state: &NearbyState,
+    ble_address: &str,
+    request: &TransferRequest,
+) -> Result<Decision, String> {
+    let mut sender = state
+        .while_running(Sender::connect(app, ble_address, request))
+        .await?;
+    let result = state.while_running(sender.negotiate()).await;
+    sender.close().await;
+    result
+}
+
+pub(super) async fn receive(app: &AppHandle, session: BtpSession<'_>) -> Result<(), String> {
+    let state = app.state::<Arc<NearbyState>>();
+    let receiver = Receiver::accept(app, session).await?;
+
+    let Some(permit) = state.coordinator.try_acquire_transfer() else {
+        receiver
+            .fail("Another Nearby transfer is in progress")
+            .await;
+        return Ok(());
+    };
+    let output_dir = match crate::utils::get_default_folder(app.clone()) {
+        Ok(dir) => PathBuf::from(dir),
+        Err(error) => {
+            receiver
+                .fail("Receiver could not prepare the transfer")
+                .await;
+            return Err(error);
+        }
+    };
+
+    let negotiation = state.coordinator.acquire_negotiation().await;
+    let request = receiver.request().clone();
+    let decision = receiver.negotiate().await;
+    drop(negotiation);
+
+    match decision {
+        Ok(Decision::Accepted(link)) => {
+            let transfer = Transfer {
+                app: app.clone(),
+                request,
+                payload: Payload::Receive { output_dir },
+            };
+            tauri::async_runtime::spawn(transfer.run(link, permit));
+            Ok(())
+        }
+        Ok(Decision::Declined) => {
+            events::emit_receive(app, &request, Status::Rejected(None));
+            Ok(())
+        }
+        Err(error) => {
+            events::emit_receive(app, &request, Status::Failed(&error));
+            Err(error)
+        }
+    }
+}
+
+async fn prepare_send(
     app: &AppHandle,
     file_uri: String,
     sender_name: String,
-) -> Result<(PreparedTransfer, TransferRequest), String> {
+) -> Result<(SendSource, TransferRequest), String> {
     let (source, meta) = SendSource::prepare(app, file_uri).await?;
     let is_folder = meta.transfer_type == Type::Folder;
     let request = TransferRequest {
-        request_id: Uuid::new_v4(),
+        id: Uuid::new_v4(),
         sender_name,
         sender_os: platform().into(),
         file_name: meta.relative_path,
         total_size: if is_folder { 0 } else { meta.size },
         is_folder,
     };
-    Ok((PreparedTransfer(Payload::Send(source)), request))
+    Ok((source, request))
 }
 
-pub(super) fn prepare_receive(app: &AppHandle) -> Result<PreparedTransfer, String> {
-    let output_dir = PathBuf::from(crate::utils::get_default_folder(app.clone())?);
-    Ok(PreparedTransfer(Payload::Receive { output_dir }))
-}
-
-pub(super) fn start(reporter: events::Lease, link: Link, prepared: PreparedTransfer) {
-    tauri::async_runtime::spawn(prepared.0.run(reporter, link));
+struct Transfer {
+    app: AppHandle,
+    request: TransferRequest,
+    payload: Payload,
 }
 
 enum Payload {
-    Send(SendSource),
-    Receive { output_dir: PathBuf },
+    Send {
+        source: SendSource,
+        ble_address: String,
+    },
+    Receive {
+        output_dir: PathBuf,
+    },
 }
 
-impl Payload {
-    async fn run(self, reporter: events::Lease, link: Link) {
+impl Transfer {
+    async fn run(self, link: Link, _permit: OwnedMutexGuard<()>) {
         let Link { endpoint, password } = link;
-        reporter.connecting(match &endpoint {
+        self.emit(Status::Connecting(match &endpoint {
             Endpoint::Lan(_) => "Connecting over local network…",
             Endpoint::Host(_) => "Waiting for peer to join hotspot…",
             Endpoint::Join(_) => "Joining temporary Wi-Fi hotspot…",
-        });
-        let (lease, stream) = match endpoint.connect(reporter.app()).await {
+        }));
+        let (lease, stream) = match endpoint.connect(&self.app).await {
             Ok(connected) => connected,
-            Err(error) => return reporter.failed(&error),
+            Err(error) => return self.emit(Status::Failed(&error)),
         };
-        let result = lease.wait(self.execute(&reporter, stream, &password)).await;
+        let result = lease.wait(self.execute(stream, &password)).await;
         lease.close().await;
         match result {
-            Ok(()) => reporter.completed(self.completion_message()),
-            Err(error) => reporter.failed(&error),
+            Ok(()) => {
+                let message = self.completion_message();
+                self.emit(Status::Completed(message.as_deref()));
+            }
+            Err(error) => self.emit(Status::Failed(&error)),
+        }
+    }
+
+    fn emit(&self, status: Status<'_>) {
+        match &self.payload {
+            Payload::Send { ble_address, .. } => {
+                events::emit_send(&self.app, &self.request, ble_address, status);
+            }
+            Payload::Receive { .. } => events::emit_receive(&self.app, &self.request, status),
         }
     }
 
     fn completion_message(&self) -> Option<String> {
-        match self {
-            Self::Send(_) => None,
-            Self::Receive { output_dir } => Some(format!("Saved to {}", output_dir.display())),
+        match &self.payload {
+            Payload::Send { .. } => None,
+            Payload::Receive { output_dir } => Some(format!("Saved to {}", output_dir.display())),
         }
     }
 
-    async fn execute(
-        &self,
-        reporter: &events::Lease,
-        stream: TcpStream,
-        password: &str,
-    ) -> Result<(), String> {
+    async fn execute(&self, stream: TcpStream, password: &str) -> Result<(), String> {
         #[cfg(target_os = "android")]
-        let mut cancellation = reporter.app().state::<NearbyService>().cancellation();
-        reporter.progress(0);
+        let mut cancellation = self.app.state::<NearbyService>().cancellation();
+        self.emit(Status::Transferring(0));
         let (tx, mut rx) = mpsc::channel(32);
         let operation = async {
-            match self {
-                Self::Receive { output_dir } => {
+            match &self.payload {
+                Payload::Receive { output_dir } => {
                     flying::receive::run_receiver(Box::new(stream), password, output_dir, Some(tx))
                         .await
                         .map_err(|e| format!("Receive failed: {e}"))
                 }
-                Self::Send(source) => source.send(reporter.app(), stream, password, tx).await,
+                Payload::Send { source, .. } => source.send(&self.app, stream, password, tx).await,
             }
         };
         #[cfg(target_os = "android")]
@@ -105,7 +251,7 @@ impl Payload {
         loop {
             tokio::select! {
                 result = &mut operation => return result,
-                Some(pct) = rx.recv() => reporter.progress(pct),
+                Some(pct) = rx.recv() => self.emit(Status::Transferring(pct)),
             }
         }
     }

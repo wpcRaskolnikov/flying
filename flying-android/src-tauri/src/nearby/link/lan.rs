@@ -12,8 +12,6 @@ use tokio::{
 };
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
-
-const HEDGED_DELAY: Duration = Duration::from_millis(350);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(6);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -115,37 +113,22 @@ pub async fn probe(creds: &Credentials, probe_key: [u8; 32]) -> Option<TcpStream
         return None;
     }
 
-    let launch = |candidates: &mut JoinSet<_>| {
+    timeout(PROBE_TIMEOUT, async {
+        let mut candidates = JoinSet::new();
         for &ip in &creds.addrs {
             let addr = SocketAddr::new(ip, creds.port);
             candidates.spawn(connect_and_verify(addr, probe_key));
         }
-    };
-
-    timeout(PROBE_TIMEOUT, async {
-        let mut candidates = JoinSet::new();
-        launch(&mut candidates);
-
-        match timeout(HEDGED_DELAY, first_verified(&mut candidates)).await {
-            Ok(result) => result,
-            Err(_) => {
-                launch(&mut candidates);
-                first_verified(&mut candidates).await
+        while let Some(result) = candidates.join_next().await {
+            if let Ok(Some(stream)) = result {
+                return Some(stream);
             }
         }
+        None
     })
     .await
     .ok()
     .flatten()
-}
-
-async fn first_verified(candidates: &mut JoinSet<Option<TcpStream>>) -> Option<TcpStream> {
-    while let Some(result) = candidates.join_next().await {
-        if let Ok(Some(stream)) = result {
-            return Some(stream);
-        }
-    }
-    None
 }
 
 async fn connect_and_verify(addr: SocketAddr, probe_key: [u8; 32]) -> Option<TcpStream> {

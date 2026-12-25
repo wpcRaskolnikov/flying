@@ -7,12 +7,7 @@ const VERSION: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Signal {
     TransferRequest {
-        request_id: [u8; 16],
-        sender_name: String,
-        sender_os: String,
-        file_name: String,
-        total_size: u64,
-        is_folder: bool,
+        request: TransferRequest,
         x25519_pubkey: [u8; 32],
     },
     TransferDeclined,
@@ -36,18 +31,6 @@ pub(super) enum Signal {
 }
 
 impl Signal {
-    pub(super) fn from_request(request: &TransferRequest, x25519_pubkey: [u8; 32]) -> Self {
-        Self::TransferRequest {
-            request_id: request.request_id.into_bytes(),
-            sender_name: request.sender_name.clone(),
-            sender_os: request.sender_os.clone(),
-            file_name: request.file_name.clone(),
-            total_size: request.total_size,
-            is_folder: request.is_folder,
-            x25519_pubkey,
-        }
-    }
-
     fn encode(&self) -> Result<Vec<u8>, String> {
         postcard::to_allocvec(&(VERSION, self)).map_err(|e| e.to_string())
     }

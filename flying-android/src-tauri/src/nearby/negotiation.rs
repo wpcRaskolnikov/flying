@@ -4,8 +4,8 @@ mod protocol;
 mod receiver;
 mod sender;
 
-pub(super) use receiver::receive;
-pub(super) use sender::send;
+pub(super) use receiver::Receiver;
+pub(super) use sender::Sender;
 
 use super::link::{Endpoint, HOST_TIMEOUT, HotspotCredentials, LanCredentials, WifiCapabilities};
 use super::models::Link;
@@ -17,6 +17,11 @@ use tauri::AppHandle;
 const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 const HOTSPOT_READY_WAIT_TIMEOUT: Duration = HOST_TIMEOUT.saturating_add(Duration::from_secs(10));
+
+pub(super) enum Decision {
+    Accepted(Link),
+    Declined,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Host {
@@ -39,12 +44,10 @@ fn select_host(
         }
     }
 
-    let receiver_rank = priority(receiver_os);
-    let sender_rank = priority(sender_os);
-    let receiver_can_host = receiver_rank > 0 && receiver.can_host() && sender.can_join();
-    let sender_can_host = sender_rank > 0 && sender.can_host() && receiver.can_join();
+    let receiver_can_host = receiver.can_host() && sender.can_join();
+    let sender_can_host = sender.can_host() && receiver.can_join();
     match (receiver_can_host, sender_can_host) {
-        (true, true) if sender_rank > receiver_rank => Ok(Host::Sender),
+        (true, true) if priority(sender_os) > priority(receiver_os) => Ok(Host::Sender),
         (true, _) => Ok(Host::Receiver),
         (false, true) => Ok(Host::Sender),
         (false, false) => Err("No compatible Wi-Fi hotspot host and client available".into()),
@@ -64,6 +67,13 @@ async fn notify_failure(channel: &mut Channel<'_>, reason: &str) {
         reason: reason.into(),
     };
     let _ = channel.send(failure).await;
+}
+
+async fn report_err<T>(channel: &mut Channel<'_>, result: Result<T, String>) -> Result<T, String> {
+    if let Err(error) = &result {
+        notify_failure(channel, error).await;
+    }
+    result
 }
 
 async fn start_hotspot(

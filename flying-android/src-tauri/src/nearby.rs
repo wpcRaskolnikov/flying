@@ -13,7 +13,8 @@ mod transfer;
 pub(super) use android_service::init as init_android_service;
 pub(crate) use discovery::ScanVisibility;
 use models::TransferRequest;
-pub use models::{NearbyPeer, NearbyServiceState, NearbyState};
+pub use models::{NearbyPeer, NearbyServiceState};
+pub use state::NearbyState;
 
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -49,8 +50,7 @@ pub async fn nearby_start(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    let result = state.set_enabled(&app, true).await;
-    state.finish_config_change(&app, result).await
+    state.set_enabled(&app, true).await
 }
 
 #[tauri::command]
@@ -58,20 +58,16 @@ pub async fn nearby_stop(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
 ) -> Result<NearbyServiceState, String> {
-    let result = state.set_enabled(&app, false).await;
-    state.finish_config_change(&app, result).await
+    state.set_enabled(&app, false).await
 }
 
 #[tauri::command]
 pub async fn update_nearby_config(
     app: AppHandle,
     state: State<'_, Arc<NearbyState>>,
-    device_name: Option<String>,
-    enabled: Option<bool>,
+    device_name: String,
 ) -> Result<NearbyServiceState, String> {
-    let result = state.update_config(&app, device_name, enabled).await;
-
-    state.finish_config_change(&app, result).await
+    state.set_device_name(&app, &device_name).await
 }
 
 #[tauri::command]
@@ -109,5 +105,5 @@ pub async fn nearby_send_to_peer(
     ble_address: String,
     file_uri: String,
 ) -> Result<String, String> {
-    negotiation::send(app, ble_address, file_uri).await
+    transfer::send(app, ble_address, file_uri).await
 }
