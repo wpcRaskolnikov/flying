@@ -14,7 +14,6 @@ export interface ServiceStatus {
   permissionsGranted: boolean;
   overlayGranted: boolean;
   backgroundStatus?: {
-    manufacturer: string;
     ignoringBatteryOptimizations: boolean | null;
     backgroundRestricted: boolean | null;
   } | null;

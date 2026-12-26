@@ -8,10 +8,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -19,145 +19,128 @@ import android.provider.Settings
 import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
-
+import androidx.lifecycle.ProcessLifecycleOwner
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.TauriPlugin
-import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 
 @InvokeArg
-class NearbyActions {
-    lateinit var handler: Channel
+class UpdateArgs {
+    var spec: ServiceSpec? = null
 }
+
+@InvokeArg
+data class ServiceSpec(
+    var text: String = "",
+    var progress: Int? = null,
+    var actionLabel: String? = null,
+    var actionToken: String? = null,
+    var wakeLock: Boolean = false
+)
 
 @TauriPlugin(
     permissions = [
         Permission(alias = "notifications", strings = [Manifest.permission.POST_NOTIFICATIONS])
     ]
 )
-class NearbyServicePlugin(private val activity: Activity) : Plugin(activity) {
+class NearbyServicePlugin(activity: Activity) : Plugin(activity) {
+    private val appContext = activity.applicationContext
 
-    @Command
-    fun configure(invoke: Invoke) {
-        val actions = invoke.parseArgs(NearbyActions::class.java)
-        activity.runOnUiThread {
-            if (!activity.isDestroyed) NearbyService.actions = actions.handler
-            invoke.resolve()
+    init {
+        NearbyService.onAction = { token ->
+            trigger("nearby-action", JSObject().put("token", token))
         }
     }
 
     @Command
     fun update(invoke: Invoke) {
-        val args = invoke.getArgs()
-        activity.runOnUiThread {
-            if (!activity.isDestroyed) NearbyService.update(activity as AppCompatActivity, args)
+        val spec = invoke.parseArgs(UpdateArgs::class.java).spec
+        appContext.mainExecutor.execute {
+            NearbyService.applySpec(appContext, spec)
             invoke.resolve()
         }
     }
 
     @Command
     fun backgroundStatus(invoke: Invoke) {
-        val status = JSObject().put("manufacturer", Build.MANUFACTURER)
+        val status = JSObject()
         // Some vendor builds may only expose one of the two Android checks.
-        try {
-            activity.getSystemService(PowerManager::class.java)?.let {
-                status.put("ignoringBatteryOptimizations", it.isIgnoringBatteryOptimizations(activity.packageName))
-            }
-        } catch (e: RuntimeException) {
-            Log.w("NearbyService", "Cannot read battery optimization status", e)
-        }
-        try {
-            activity.getSystemService(ActivityManager::class.java)?.let {
-                status.put("backgroundRestricted", it.isBackgroundRestricted)
-            }
-        } catch (e: RuntimeException) {
-            Log.w("NearbyService", "Cannot read background restrictions", e)
-        }
+        runCatching {
+            appContext.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(appContext.packageName)
+        }.onSuccess { if (it != null) status.put("ignoringBatteryOptimizations", it) }
+            .onFailure { Log.w(NearbyService.TAG, "Cannot read battery optimization status", it) }
+
+        runCatching {
+            appContext.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted
+        }.onSuccess { if (it != null) status.put("backgroundRestricted", it) }
+            .onFailure { Log.w(NearbyService.TAG, "Cannot read background restrictions", it) }
+
         invoke.resolve(status)
     }
 
     @Command
     fun openBackgroundSettings(invoke: Invoke) {
-        activity.runOnUiThread {
-            if (activity.isFinishing || activity.isDestroyed) {
-                invoke.reject("Flying is no longer active.")
-                return@runOnUiThread
-            }
-            try {
-                val uri = Uri.fromParts("package", activity.packageName, null)
-                activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
-                invoke.resolve()
-            } catch (e: RuntimeException) {
-                Log.w("NearbyService", "Cannot open app settings", e)
-                invoke.reject("Open Settings → Apps → Flying manually.")
-            }
+        try {
+            val uri = Uri.fromParts("package", appContext.packageName, null)
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+            invoke.resolve()
+        } catch (e: RuntimeException) {
+            Log.w(NearbyService.TAG, "Cannot open app settings", e)
+            invoke.reject("Open Settings → Apps → Flying manually.")
         }
     }
 
     override fun onResume(activity: AppCompatActivity) {
-        if (activity === this.activity) NearbyService.ensureRunning(activity)
-    }
-
-    override fun onDestroy(activity: AppCompatActivity) {
-        if (activity === this.activity) {
-            NearbyService.actions = null
-            NearbyService.update(activity, JSObject())
-        }
+        NearbyService.ensureRunning(appContext)
     }
 }
 
 // All state changes, service callbacks and notification actions run on the main thread.
-// Rust owns the actual BLE and Wi-Fi sessions; a service restart alone cannot restore them.
+// Rust owns the actual BLE and Wi-Fi sessions and drives the declarative notification spec.
 class NearbyService : Service() {
     companion object {
-        private const val TAG = "NearbyService"
+        internal const val TAG = "NearbyService"
         private const val CHANNEL = "nearby_sharing"
         private const val NOTIFICATION = 7301
-        private const val STOP = "stop"
-        private const val CANCEL = "cancel"
+        private const val ACTION_COMMAND = "com.wpc.flying_android.NEARBY_ACTION"
         private const val WAKE_TIMEOUT_MS = 10 * 60_000L
-        private const val UPDATE_INTERVAL_MS = 500L
 
-        internal var actions: Channel? = null
+        internal var onAction: ((String) -> Unit)? = null
         private var instance: NearbyService? = null
         private var starting = false
-        private var listening = false
-        private var transfer: Transfer? = null
+        private var spec: ServiceSpec? = null
 
-        internal fun update(activity: AppCompatActivity, args: JSObject) {
-            listening = args.optBoolean("listening")
-            transfer = args.optJSONObject("transfer")?.let {
-                Transfer(
-                    it.getString("requestId"), it.getBoolean("receiving"), it.getBoolean("waiting"),
-                    it.optInt("progress", -1).takeIf { value -> value >= 0 }
-                )
-            }
+        internal fun applySpec(context: Context, next: ServiceSpec?) {
+            spec = next
             val service = instance
             when {
-                !listening && transfer == null -> service?.shutdown()
-                service != null -> service.refresh()
-                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) -> ensureRunning(activity)
-                // Cold start can finish BLE setup before the Activity is visible. Retry onResume.
+                next == null -> service?.shutdown()
+                service != null -> service.refresh(next)
+                ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) -> {
+                    ensureRunning(context)
+                }
+                // Cold start can finish BLE setup before the app reaches STARTED. Retry onResume.
             }
         }
 
-        internal fun ensureRunning(activity: AppCompatActivity) {
-            if ((!listening && transfer == null) || instance != null || starting || actions == null) return
+        internal fun ensureRunning(context: Context) {
+            if (spec == null || instance != null || starting || onAction == null) return
             try {
-                activity.startForegroundService(Intent(activity, NearbyService::class.java))
+                context.startForegroundService(Intent(context, NearbyService::class.java))
                 starting = true
             } catch (e: RuntimeException) {
-                // Android may reject a start racing with the Activity going into the background.
+                // Android may reject a start racing with the app going into the background.
                 Log.w(TAG, "Cannot start Nearby service; retrying on next resume", e)
             }
         }
     }
-
-    private data class Transfer(val id: String, val receiving: Boolean, val waiting: Boolean, val progress: Int?)
 
     private val notifications by lazy { checkNotNull(getSystemService(NotificationManager::class.java)) }
     private val wakeLock by lazy {
@@ -166,8 +149,7 @@ class NearbyService : Service() {
             .apply { setReferenceCounted(false) }
     }
     private var wakeSince = 0L
-    private var lastUpdate = 0L
-    private var displayed: Transfer? = null
+    private var displayed: ServiceSpec? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -179,90 +161,87 @@ class NearbyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val mustPromote = starting
         starting = false
-        if (instance !== this) {
+        val current = spec
+
+        if (instance !== this && (mustPromote || current != null)) {
             try {
-                startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                startForeground(
+                    NOTIFICATION,
+                    notification(current ?: ServiceSpec()),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
             } catch (e: RuntimeException) {
                 Log.e(TAG, "Could not promote Nearby service", e)
                 stopSelf()
                 return START_NOT_STICKY
             }
             instance = this
-            displayed = transfer
-            lastUpdate = SystemClock.elapsedRealtime()
+            displayed = current
             Log.i(TAG, "Foreground service started")
         }
-        if (actions == null || (!listening && transfer == null)) {
+
+        if (current == null || onAction == null) {
             shutdown()
             return START_NOT_STICKY
         }
-        refresh()
-        val active = transfer
-        when (intent?.action) {
-            STOP -> if (active == null) actions?.send(JSObject().put("action", STOP))
-            CANCEL -> if (active?.progress != null && intent.identifier == active.id) {
-                actions?.send(JSObject().put("action", CANCEL).put("requestId", active.id))
+
+        refresh(current)
+        if (intent?.action == ACTION_COMMAND) {
+            val token = intent.identifier
+            if (token != null && token == current.actionToken) {
+                onAction?.invoke(token)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun refresh() {
+    private fun refresh(current: ServiceSpec) {
         val now = SystemClock.elapsedRealtime()
-        val active = transfer
-        if (active == null || (active.receiving && active.waiting)) {
-            // An unsolicited offer must not be able to hold the CPU awake.
+        if (!current.wakeLock) {
             releaseWakeLock()
         } else if (!wakeLock.isHeld || now - wakeSince >= WAKE_TIMEOUT_MS / 2) {
             // Renew only on activity. A stalled transfer cannot hold the CPU awake indefinitely.
             wakeLock.acquire(WAKE_TIMEOUT_MS)
             wakeSince = now
         }
-        val previous = displayed
-        if (active == previous) return
-        if (active?.progress != null && previous != null && active.id == previous.id &&
-            (previous.progress ?: 0) > 0 && now - lastUpdate < UPDATE_INTERVAL_MS
-        ) return
-        if (active?.waiting == true) Log.i(TAG, "Waiting for confirmation")
-        notifications.notify(NOTIFICATION, notification())
-        lastUpdate = now
-        displayed = active
+
+        if (current != displayed) {
+            notifications.notify(NOTIFICATION, notification(current))
+            displayed = current
+        }
     }
 
-    private fun notification(): Notification {
-        val open = Intent(this, MainActivity::class.java)
-        val active = transfer
-        val text = when {
-            active == null -> getString(R.string.nearby_listening)
-            active.waiting && active.receiving -> getString(R.string.nearby_incoming)
-            active.waiting -> getString(R.string.nearby_waiting)
-            active.progress == null -> getString(R.string.nearby_connecting)
-            active.progress == 0 -> getString(R.string.nearby_starting)
-            active.receiving -> getString(R.string.nearby_receiving, active.progress)
-            else -> getString(R.string.nearby_sending, active.progress)
+    private fun notification(current: ServiceSpec): Notification {
+        val open = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
         }
         val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_nearby)
             .setContentTitle(getString(R.string.nearby_title))
-            .setContentText(text)
+            .setContentText(current.text)
             .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-        if (active != null && !active.waiting) {
-            val progress = active.progress ?: 0
-            builder.setProgress(100, progress, progress == 0)
+
+        current.progress?.let { progress ->
+            val indeterminate = progress < 0
+            builder.setProgress(100, if (indeterminate) 0 else progress, indeterminate)
         }
-        if (active == null || active.progress != null) {
+
+        val label = current.actionLabel
+        val token = current.actionToken
+        if (label != null && token != null) {
             val command = Intent(this, NearbyService::class.java).apply {
-                action = if (active == null) STOP else CANCEL
-                identifier = active?.id
+                action = ACTION_COMMAND
+                identifier = token
             }
-            val action = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE)
-            val label = getString(if (active == null) R.string.nearby_stop else R.string.nearby_cancel)
-            builder.addAction(Notification.Action.Builder(null, label, action).build())
+            val pending = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(Notification.Action.Builder(null, label, pending).build())
         }
         return builder.build()
     }
@@ -272,9 +251,11 @@ class NearbyService : Service() {
     }
 
     private fun shutdown() {
-        instance = null
+        val wasForeground = instance === this
+        if (wasForeground) instance = null
+        displayed = null
         releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (wasForeground) stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 

@@ -18,13 +18,13 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 #[cfg(target_os = "android")]
-pub(super) use android_service::init as init_android_service;
-#[cfg(target_os = "android")]
 use tauri_plugin_android_overlay::AndroidOverlayExt;
 #[cfg(target_os = "android")]
 use tauri_plugin_ble::PermissionState;
 
-pub fn setup(app: &AppHandle) {
+pub fn setup(app: &AppHandle) -> tauri::Result<()> {
+    #[cfg(target_os = "android")]
+    app.plugin(android_service::init())?;
     let state = Arc::new(NearbyState::new(app));
     app.manage(state.clone());
 
@@ -36,6 +36,7 @@ pub fn setup(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         state.monitor_recovery(&app).await;
     });
+    Ok(())
 }
 
 #[tauri::command]
@@ -102,4 +103,9 @@ pub async fn nearby_send_to_peer(
     file_uri: String,
 ) -> Result<(), String> {
     transfer::send(app, ble_address, file_uri).await
+}
+
+#[tauri::command]
+pub fn nearby_cancel_transfer(state: State<'_, Arc<NearbyState>>) {
+    state.cancel_transfer(None);
 }

@@ -1,5 +1,3 @@
-#[cfg(target_os = "android")]
-use super::android_service::NearbyService;
 use super::{
     NearbyState, TransferRequest,
     ble::BtpSession,
@@ -14,6 +12,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 #[cfg(target_os = "android")]
 use tauri_plugin_android_fs::{AndroidFsExt, FsUri};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_os::platform;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedMutexGuard, mpsc};
@@ -194,7 +193,10 @@ impl Transfer {
         let result = lease.wait(self.execute(stream, &password)).await;
         lease.close().await;
         match result {
-            Ok(()) => self.emit(Status::Completed(self.completion_message())),
+            Ok(()) => {
+                self.emit(Status::Completed(self.completion_message()));
+                notify_transfer_complete(&self.app);
+            }
             Err(error) => self.emit(Status::Failed(error)),
         }
     }
@@ -216,34 +218,41 @@ impl Transfer {
     }
 
     async fn execute(&self, stream: TcpStream, password: &str) -> Result<(), String> {
-        #[cfg(target_os = "android")]
-        let mut cancellation = self.app.state::<NearbyService>().cancellation();
+        let state = self.app.state::<Arc<NearbyState>>();
+        let cancellation = state.register_cancel(self.request.id);
         self.emit(Status::Transferring(0));
         let (tx, mut rx) = mpsc::channel(32);
         let operation = async {
-            match &self.payload {
-                Payload::Receive { output_dir } => {
-                    flying::receive::run_receiver(Box::new(stream), password, output_dir, Some(tx))
-                        .await
-                        .map_err(|e| format!("Receive failed: {e}"))
-                }
-                Payload::Send { source, .. } => source.send(&self.app, stream, password, tx).await,
-            }
-        };
-        #[cfg(target_os = "android")]
-        let operation = async {
             tokio::select! {
-                result = operation => result,
-                _ = cancellation.changed() => Err("Nearby transfer cancelled".into()),
+                result = async {
+                    match &self.payload {
+                        Payload::Receive { output_dir } => {
+                            flying::receive::run_receiver(
+                                Box::new(stream),
+                                password,
+                                output_dir,
+                                Some(tx),
+                            )
+                            .await
+                            .map_err(|e| format!("Receive failed: {e}"))
+                        }
+                        Payload::Send { source, .. } => {
+                            source.send(&self.app, stream, password, tx).await
+                        }
+                    }
+                } => result,
+                () = cancellation.cancelled() => Err("Nearby transfer cancelled".into()),
             }
         };
         tokio::pin!(operation);
-        loop {
+        let result = loop {
             tokio::select! {
-                result = &mut operation => return result,
+                result = &mut operation => break result,
                 Some(pct) = rx.recv() => self.emit(Status::Transferring(pct)),
             }
-        }
+        };
+        state.clear_cancel(self.request.id);
+        result
     }
 }
 
@@ -313,4 +322,21 @@ impl SendSource {
             .await
             .map_err(|e| format!("Send failed: {e}"))
     }
+}
+
+fn notify_transfer_complete(app: &AppHandle) {
+    let notification = app
+        .notification()
+        .builder()
+        .title("Transfer complete")
+        .auto_cancel();
+    #[cfg(target_os = "android")]
+    let notification = notification.icon("ic_nearby");
+
+    // The mobile plugin waits synchronously for Android to respond.
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = notification.show() {
+            warn!("Could not show transfer completion notification: {error}");
+        }
+    });
 }

@@ -10,8 +10,18 @@ import NearbyStatus from "./NearbyStatus";
 import { useNearby } from "./useNearby";
 
 function NearbyPage({ active }: { active: boolean }) {
-  const { isAndroid, status, peers, transfers, sendToPeer, starting, startNearby, refreshState } =
-    useNearby();
+  const {
+    isAndroid,
+    status,
+    peers,
+    transfers,
+    sendToPeer,
+    cancelling,
+    cancelTransfer,
+    starting,
+    startNearby,
+    refreshState,
+  } = useNearby();
   const [selection, setSelection] = useState<PickedEntity | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const { showSnackbar } = useSnackbar();
@@ -97,8 +107,10 @@ function NearbyPage({ active }: { active: boolean }) {
               peer={peer}
               transfer={transfers[peer.bleAddress]}
               busy={busy}
+              cancelling={cancelling}
               isDropTarget={hoveredAddress === peer.bleAddress}
               onSend={() => pickOrSend("file", peer.bleAddress)}
+              onCancel={cancelTransfer}
             />
           ))
         )}

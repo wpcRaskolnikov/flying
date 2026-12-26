@@ -60,6 +60,16 @@ export function useNearby() {
     [showSnackbar],
   );
 
+  const { pending: cancelling, run: cancelTransfer } = useAsyncAction(
+    async () => {
+      try {
+        await invoke<void>("nearby_cancel_transfer");
+      } catch (error) {
+        showSnackbar(`Failed to cancel transfer: ${error}`, "error");
+      }
+    },
+  );
+
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
@@ -82,7 +92,13 @@ export function useNearby() {
       } else if (transfer.status === "rejected") {
         showSnackbar("Receiver declined the transfer", "info");
       } else if (transfer.status === "error") {
-        showSnackbar(transfer.message || "Nearby transfer failed", "error");
+        const cancelled = transfer.message === "Nearby transfer cancelled";
+        showSnackbar(
+          cancelled
+            ? "Transfer cancelled"
+            : transfer.message || "Nearby transfer failed",
+          cancelled ? "info" : "error",
+        );
       }
     });
 
@@ -100,5 +116,16 @@ export function useNearby() {
     };
   }, [refreshState, showSnackbar]);
 
-  return { isAndroid, status, peers, transfers, sendToPeer, starting, startNearby, refreshState };
+  return {
+    isAndroid,
+    status,
+    peers,
+    transfers,
+    sendToPeer,
+    cancelling,
+    cancelTransfer,
+    starting,
+    startNearby,
+    refreshState,
+  };
 }

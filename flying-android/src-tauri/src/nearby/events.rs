@@ -67,14 +67,13 @@ pub(super) fn emit_receive(app: &AppHandle, request: &TransferRequest, status: S
 fn emit(app: &AppHandle, request: &TransferRequest, target: Target, status: Status) {
     #[cfg(not(target_os = "android"))]
     let _ = request;
-    let (status, progress, message) = status.parts();
     #[cfg(target_os = "android")]
     app.state::<NearbyService>().update(
-        &request.id.to_string(),
+        request.id,
         matches!(target, Target::Receive { .. }),
         &status,
-        progress,
     );
+    let (status, progress, message) = status.parts();
     let data = TransferStatusEvent {
         target,
         status,

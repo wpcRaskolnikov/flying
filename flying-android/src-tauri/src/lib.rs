@@ -29,7 +29,7 @@ pub struct CollabServerState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -49,8 +49,7 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_android_fs::init())
-        .plugin(tauri_plugin_android_overlay::init())
-        .plugin(nearby::init_android_service());
+        .plugin(tauri_plugin_android_overlay::init());
 
     builder
         .manage(nearby::ScanVisibility::default())
@@ -61,7 +60,7 @@ pub fn run() {
             if let Err(error) = tray::setup_tray(app) {
                 tracing::warn!("Tray unavailable, keeping normal close behavior: {error}");
             }
-            nearby::setup(app.handle());
+            nearby::setup(app.handle())?;
             Ok(())
         })
         .manage(SendState::default())
@@ -83,6 +82,7 @@ pub fn run() {
             nearby::nearby_stop,
             nearby::nearby_set_device_name,
             nearby::nearby_send_to_peer,
+            nearby::nearby_cancel_transfer,
             #[cfg(target_os = "android")]
             nearby::open_overlay_settings,
             #[cfg(target_os = "android")]

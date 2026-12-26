@@ -12,7 +12,9 @@ use tauri::AppHandle;
 use tauri_plugin_ble::{BleExt, PermissionState};
 use tauri_plugin_store::StoreExt;
 use tokio::sync::{Mutex, MutexGuard, Notify, OwnedMutexGuard, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use uuid::Uuid;
 
 const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 
@@ -110,6 +112,7 @@ pub struct NearbyState {
     config: watch::Sender<Config>,
     running: watch::Sender<bool>,
     discovery: Mutex<Option<DiscoveryLease>>,
+    transfer_cancel: StdMutex<Option<(Uuid, CancellationToken)>>,
     pub(super) peers: Arc<StdMutex<PeerRegistry>>,
 }
 
@@ -120,7 +123,29 @@ impl NearbyState {
             config: watch::channel(Config::load(app)).0,
             running: watch::channel(false).0,
             discovery: Mutex::new(None),
+            transfer_cancel: StdMutex::new(None),
             peers: Arc::default(),
+        }
+    }
+
+    pub(super) fn register_cancel(&self, id: Uuid) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.transfer_cancel.lock().unwrap() = Some((id, token.clone()));
+        token
+    }
+
+    pub(super) fn clear_cancel(&self, id: Uuid) {
+        let mut guard = self.transfer_cancel.lock().unwrap();
+        if guard.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn cancel_transfer(&self, expected_id: Option<Uuid>) {
+        if let Some((active_id, token)) = self.transfer_cancel.lock().unwrap().as_ref()
+            && expected_id.is_none_or(|id| *active_id == id)
+        {
+            token.cancel();
         }
     }
 
@@ -295,10 +320,9 @@ impl NearbyState {
         } = self.config.borrow().clone();
         let running = self.is_running();
         #[cfg(target_os = "android")]
-        let (overlay_granted, background_status) = tokio::join!(
-            overlay_granted(app),
-            android_service::background_status(app)
-        );
+        let overlay_granted = overlay_granted(app).await;
+        #[cfg(target_os = "android")]
+        let background_status = android_service::background_status(app);
 
         NearbyServiceState {
             enabled,
