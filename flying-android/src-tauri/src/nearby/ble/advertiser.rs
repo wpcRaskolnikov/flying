@@ -77,7 +77,7 @@ impl Advertiser {
         };
 
         PeripheralOptions {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "windows"))]
             service_data: [(super::SERVICE, device_name.as_bytes().to_vec())].into(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             local_name: Some(local_name),

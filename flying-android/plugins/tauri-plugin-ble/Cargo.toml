@@ -21,7 +21,7 @@ uuid = { version = "1", features = ["serde"] }
 serde_json = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-simplersble = "1.5.1"
+simplersble = { git = "https://github.com/simpleble/simpleble.git", rev = "7b855941df21f2503389f1e200527697b581ade9" }
 
 [build-dependencies]
 tauri-plugin = { version = "2.8.0", features = ["build"] }

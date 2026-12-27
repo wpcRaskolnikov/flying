@@ -6317,9 +6317,8 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simplersble"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dde0b8379d327a3767d35a006fe5929c0738390ec62bcb96766e7b7087c9ff7d"
+version = "1.5.2-dev"
+source = "git+https://github.com/simpleble/simpleble.git?rev=7b855941df21f2503389f1e200527697b581ade9#7b855941df21f2503389f1e200527697b581ade9"
 dependencies = [
  "cmake",
  "cxx",

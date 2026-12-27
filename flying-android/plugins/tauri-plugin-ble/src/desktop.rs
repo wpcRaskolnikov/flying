@@ -240,11 +240,11 @@ impl Peripheral {
         local: &LocalPeripheral,
         options: PeripheralOptions,
     ) -> Result<(LocalCharacteristic, LocalCharacteristic)> {
-        if !options.service_data.is_empty() {
-            return Err(Error::Unsupported);
-        }
         let uuid = options.profile.service_uuid.to_string();
         local.add_advertised_service(&uuid)?;
+        for (service_uuid, data) in &options.service_data {
+            local.set_advertised_service_data(&service_uuid.to_string(), data)?;
+        }
 
         #[cfg(target_os = "linux")]
         use simplersble::advanced::linux as adv;

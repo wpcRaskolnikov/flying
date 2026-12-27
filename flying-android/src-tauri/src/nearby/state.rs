@@ -37,8 +37,9 @@ impl Config {
                 ble::NICKNAME_BYTES
             ));
         }
-        if cfg!(target_os = "android") && name.contains(char::is_control) {
-            return Err("Android BLE nicknames cannot contain control characters".into());
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if name.contains(char::is_control) {
+            return Err("BLE nicknames cannot contain control characters".into());
         }
         if name.is_empty() || name == self.device_name {
             return Ok(false);
@@ -136,7 +137,10 @@ impl NearbyState {
 
     pub(super) fn clear_cancel(&self, id: Uuid) {
         let mut guard = self.transfer_cancel.lock().unwrap();
-        if guard.as_ref().is_some_and(|(active_id, _)| *active_id == id) {
+        if guard
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == id)
+        {
             *guard = None;
         }
     }
